@@ -1,0 +1,15 @@
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    container_name: xupertv-jellyfin
+    user: "1000:1000"
+    network_mode: "host"
+    environment:
+      - TZ=America/Argentina/Buenos_Aires
+      - JELLYFIN_PublishedServerUrl=http://192.168.0.122:8096
+    volumes:
+      - ./jellyfin/config:/config
+      - ./jellyfin/cache:/cache
+      - ./media-library/Movies:/media/Movies
+      - ./media-library/Shows:/media/Shows
+    restart: unless-stopped
