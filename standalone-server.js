@@ -134,12 +134,15 @@ function rewriteLocalhost(obj, hostHeader) {
 
 function callApi(cmd, payload, cb) {
   var q = encodeURIComponent(JSON.stringify(payload || {}));
+  var finished = false;
   var req = http.get("http://127.0.0.1:8910/" + cmd + "?q=" + q, function (res) {
     var chunks = [];
     res.on("data", function (c) {
       chunks.push(c);
     });
     res.on("end", function () {
+      if (finished) return;
+      finished = true;
       try {
         var data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         cb(null, data);
@@ -148,8 +151,17 @@ function callApi(cmd, payload, cb) {
       }
     });
   });
+  req.setTimeout(45000, function () {
+    if (finished) return;
+    finished = true;
+    cb(new Error("La API tardó demasiado en responder"));
+    req.destroy(new Error("La API tardó demasiado en responder"));
+  });
   req.on("error", function (e) {
-    cb(e);
+    if (!finished) {
+      finished = true;
+      cb(e);
+    }
   });
 }
 
@@ -220,11 +232,13 @@ var WEB_APP_HTML = `<!DOCTYPE html>
   <div>
     TV en Vivo M3U: <code id="m3u-url"></code> &nbsp;|&nbsp;
     Catálogo VOD M3U: <code id="vod-m3u-url"></code> &nbsp;|&nbsp;
+    Catálogo Series M3U: <code id="series-m3u-url"></code> &nbsp;|&nbsp;
     Sintonizador Jellyfin/Plex HDHomeRun: <code id="hdhr-url"></code>
   </div>
   <div style="display:flex;gap:6px;">
     <a class="btn" href="/playlist.m3u" target="_blank">Live.m3u</a>
     <a class="btn" href="/vod.m3u" target="_blank">VOD.m3u</a>
+    <a class="btn" href="/series.m3u" target="_blank">Series.m3u</a>
   </div>
 </div>
 <main>
@@ -245,6 +259,7 @@ var WEB_APP_HTML = `<!DOCTYPE html>
 <script>
 document.getElementById('m3u-url').textContent = location.origin + '/playlist.m3u';
 document.getElementById('vod-m3u-url').textContent = location.origin + '/vod.m3u';
+document.getElementById('series-m3u-url').textContent = location.origin + '/series.m3u';
 document.getElementById('hdhr-url').textContent = location.origin;
 
 let hls = null, mpegtsPlayer = null;
@@ -336,11 +351,12 @@ async function openItem(item) {
 
 async function resolveVod(contentId, seriesContentId, title) {
   const st = document.getElementById('status');
-  st.textContent = 'Resolviendo stream con audio AAC para ' + title + '...';
-  // resolveSmooth con container mp4 + ?aac=1 convierte cualquier pista AC3/EAC3 a AAC estéreo al vuelo
-  let res = await api('resolveSmooth', { contentId, seriesContentId, container: 'mp4', audioPreference: 'es-lat' });
+  st.textContent = 'Resolviendo stream para ' + title + '...';
+  // La ruta normal evita arrancar ffmpeg en cada reproducción. El relay solo
+  // se usa como respaldo para pistas incompatibles o archivos sin reproducción directa.
+  let res = await api('resolve', { contentId, seriesContentId });
   if (!res || !res.returnValue) {
-    res = await api('resolve', { contentId, seriesContentId });
+    res = await api('resolveSmooth', { contentId, seriesContentId, container: 'mp4', audioPreference: 'es-lat' });
   }
   if (!res || !res.returnValue) {
     st.textContent = 'Error: ' + ((res && res.errorText) || 'No se pudo resolver');
@@ -589,6 +605,46 @@ var webServer = http.createServer(function (req, res) {
     });
   }
 
+  // Lista M3U de Series: Android TV/ExoPlayer necesita una entrada distinta por episodio.
+  if (pathname === "/series.m3u") {
+    return callApi("home", { root: "series", pageNum: 1 }, function (err, data) {
+      if (err) {
+        res.writeHead(502, { "Content-Type": "text/plain" });
+        return res.end("Error cargando series");
+      }
+      var items = (data && data.items) || [];
+      var lines = ["#EXTM3U"];
+      var idx = 0;
+      function next() {
+        if (idx >= items.length) {
+          res.writeHead(200, {
+            "Content-Type": "audio/x-mpegurl; charset=utf-8",
+            "Content-Disposition": 'inline; filename="series.m3u"',
+            "Access-Control-Allow-Origin": "*",
+          });
+          return res.end(lines.join("\n") + "\n");
+        }
+        var show = items[idx++];
+        if (!show || !show.id) return next();
+        callApi("detail", { contentId: show.id }, function (detailErr, detail) {
+          var eps = (!detailErr && detail && detail.episodes) || [];
+          for (var i = 0; i < eps.length; i++) {
+            var ep = eps[i];
+            if (!ep || !ep.id) continue;
+            var epTitle = show.title + " - S01E" + (ep.number < 10 ? "0" : "") + ep.number +
+              (ep.title ? " " + ep.title : "");
+            lines.push("#EXTINF:-1 tvg-name=\"" + epTitle.replace(/"/g, "") +
+              "\" group-title=\"" + (show.title || "Series").replace(/"/g, "") + "\"," + epTitle);
+            lines.push(baseOrigin + "/vod/" + encodeURIComponent(ep.id) +
+              "/stream.mp4?seriesId=" + encodeURIComponent(show.id));
+          }
+          next();
+        });
+      }
+      next();
+    });
+  }
+
   // =========================================================================
   // ENDPOINTS DINÁMICOS DE RESOLUCIÓN AL VUELO (/live/... y /vod/...)
   // =========================================================================
@@ -613,24 +669,24 @@ var webServer = http.createServer(function (req, res) {
   if (vodMatch) {
     var contentId = decodeURIComponent(vodMatch[1]);
     var seriesContentId = (u.query && u.query.seriesId) || "";
-    return callApi("resolveSmooth", { contentId: contentId, seriesContentId: seriesContentId, container: "mp4" }, function (err, data) {
-      if (err || !data || !data.returnValue || !data.proxyPath) {
-        return callApi("resolve", { contentId: contentId, seriesContentId: seriesContentId }, function (err2, data2) {
-          if (err2 || !data2 || !data2.proxyPath) {
-            res.writeHead(502, { "Content-Type": "text/plain" });
-            return res.end("Error resolviendo VOD");
-          }
-          var rw2 = rewriteLocalhost(data2, hostHeader);
-          res.writeHead(302, { Location: rw2.proxyPath, "Access-Control-Allow-Origin": "*" });
-          res.end();
-        });
+    return callApi("resolve", { contentId: contentId, seriesContentId: seriesContentId }, function (err, data) {
+      if (!err && data && data.returnValue && data.proxyPath) {
+        var rw = rewriteLocalhost(data, hostHeader);
+        res.writeHead(302, { Location: rw.proxyPath, "Access-Control-Allow-Origin": "*" });
+        return res.end();
       }
-      var rw = rewriteLocalhost(data, hostHeader);
-      res.writeHead(302, {
-        Location: ensureAacParam(rw.proxyPath),
-        "Access-Control-Allow-Origin": "*",
+      return callApi("resolveSmooth", { contentId: contentId, seriesContentId: seriesContentId, container: "mp4", audioPreference: "es-lat" }, function (err2, data2) {
+        if (err2 || !data2 || !data2.proxyPath) {
+          res.writeHead(502, { "Content-Type": "text/plain" });
+          return res.end("Error resolviendo VOD");
+        }
+        var rw2 = rewriteLocalhost(data2, hostHeader);
+        res.writeHead(302, {
+          Location: ensureAacParam(rw2.proxyPath),
+          "Access-Control-Allow-Origin": "*",
+        });
+        res.end();
       });
-      res.end();
     });
   }
 
@@ -644,6 +700,7 @@ webServer.listen(WEB_PORT, "0.0.0.0", function () {
   console.log("  - Web App (PC / Smart TV) : http://" + LAN_IP + ":" + WEB_PORT);
   console.log("  - Lista M3U Live TV       : http://" + LAN_IP + ":" + WEB_PORT + "/playlist.m3u");
   console.log("  - Lista M3U Películas VOD : http://" + LAN_IP + ":" + WEB_PORT + "/vod.m3u");
+  console.log("  - Lista M3U Series        : http://" + LAN_IP + ":" + WEB_PORT + "/series.m3u");
   console.log("  - Sintonizador HDHomeRun  : http://" + LAN_IP + ":" + WEB_PORT);
   console.log("=================================================================");
 });
