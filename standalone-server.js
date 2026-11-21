@@ -56,7 +56,7 @@ Module.prototype._compile = function (content, filename) {
     content = content
       .replace(/http:\/\/127\.0\.0\.1:/g, "http://" + LAN_IP + ":")
       .replace(/HOST\s*=\s*"127\.0\.0\.1"/g, 'HOST = "' + LAN_IP + '"')
-      .replace(/MAX_TOKENS\s*=\s*6/g, "MAX_TOKENS = 120")
+      .replace(/MAX_TOKENS\s*=\s*6/g, "MAX_TOKENS = 2000")
       .replace(
         '/hls/" + e + "/" + base64Url(urlmod.resolve(t, r))',
         '/hls/" + e + "/" + base64Url(urlmod.resolve(t, r)) + (/\\.ts(\\?|$)/i.test(r) ? ".ts" : /\\.m3u8(\\?|$)/i.test(r) ? ".m3u8" : "")'
@@ -175,8 +175,9 @@ function ensureAacParam(urlStr) {
   return urlStr;
 }
 
-// 7. Interfaz Web para Smart TV y PC
-var WEB_APP_HTML = `<!DOCTYPE html>
+// 7. Interfaz Web retirada: el servidor expone solo API y formatos compatibles
+// con Jellyfin/Plex/Kodi. El bloque anterior se conserva fuera del codigo activo.
+/*
 <html lang="es">
 <head>
 <meta charset="utf-8">
@@ -455,8 +456,12 @@ loadHome('movies');
 </script>
 </body>
 </html>`;
+*/
 
-// 8. Servidor principal (Web UI + M3U Live + M3U VOD + Emulador HDHomeRun para Plex/Jellyfin)
+var vodResolveCache = {};
+var VOD_RESOLVE_TTL = 10 * 60 * 1000;
+
+// 8. Servidor principal (M3U Live + M3U VOD + Emulador HDHomeRun para Plex/Jellyfin)
 var webServer = http.createServer(function (req, res) {
   var u = urlmod.parse(req.url, true);
   var pathname = u.pathname || "/";
@@ -464,8 +469,8 @@ var webServer = http.createServer(function (req, res) {
   var baseOrigin = "http://" + hostHeader;
 
   if (pathname === "/" || pathname === "/index.html") {
-    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-    return res.end(WEB_APP_HTML);
+    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify({ returnValue: false, errorText: "Frontend disabled" }));
   }
 
   // Canales deportivos TvPlus
@@ -669,8 +674,19 @@ var webServer = http.createServer(function (req, res) {
   if (vodMatch) {
     var contentId = decodeURIComponent(vodMatch[1]);
     var seriesContentId = (u.query && u.query.seriesId) || "";
+    var cacheKey = contentId + ":" + seriesContentId;
+    var cachedVod = vodResolveCache[cacheKey];
+    if (cachedVod && Date.now() - cachedVod.at < VOD_RESOLVE_TTL && cachedVod.data) {
+      var rwCached = rewriteLocalhost(cachedVod.data, hostHeader);
+      res.writeHead(302, {
+        Location: cachedVod.isRelay ? ensureAacParam(rwCached.proxyPath) : rwCached.proxyPath,
+        "Access-Control-Allow-Origin": "*",
+      });
+      return res.end();
+    }
     return callApi("resolve", { contentId: contentId, seriesContentId: seriesContentId }, function (err, data) {
       if (!err && data && data.returnValue && data.proxyPath) {
+        vodResolveCache[cacheKey] = { at: Date.now(), data: data, isRelay: false };
         var rw = rewriteLocalhost(data, hostHeader);
         res.writeHead(302, { Location: rw.proxyPath, "Access-Control-Allow-Origin": "*" });
         return res.end();
@@ -680,6 +696,7 @@ var webServer = http.createServer(function (req, res) {
           res.writeHead(502, { "Content-Type": "text/plain" });
           return res.end("Error resolviendo VOD");
         }
+        vodResolveCache[cacheKey] = { at: Date.now(), data: data2, isRelay: true };
         var rw2 = rewriteLocalhost(data2, hostHeader);
         res.writeHead(302, {
           Location: ensureAacParam(rw2.proxyPath),
@@ -696,8 +713,7 @@ var webServer = http.createServer(function (req, res) {
 
 webServer.listen(WEB_PORT, "0.0.0.0", function () {
   console.log("=================================================================");
-  console.log("  XUPERTV BACKEND + MEDIA CENTER ACTIVO");
-  console.log("  - Web App (PC / Smart TV) : http://" + LAN_IP + ":" + WEB_PORT);
+  console.log("  XUPERTV BACKEND ACTIVO");
   console.log("  - Lista M3U Live TV       : http://" + LAN_IP + ":" + WEB_PORT + "/playlist.m3u");
   console.log("  - Lista M3U Películas VOD : http://" + LAN_IP + ":" + WEB_PORT + "/vod.m3u");
   console.log("  - Lista M3U Series        : http://" + LAN_IP + ":" + WEB_PORT + "/series.m3u");

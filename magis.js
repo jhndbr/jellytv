@@ -21,7 +21,7 @@ var crypto = require("crypto"),
   PORTAL_CODE = "masnew",
   APP_ID = "com.android.msandroid",
   APK_VERSION = "49902",
-  SPKG_VER = "2024-09-10 06:25:30_33_13_",
+  SPKG_VER = "2025-08-07 05:40:11_36_16_",
   APK_VER_HEADER = "43404",
   USER_AGENT = "okhttp/3.12.12",
   CONTENT_TYPE = "application/json;charset=utf-8",
@@ -56,6 +56,7 @@ var crypto = require("crypto"),
     aaa100080: 1,
     aaa100082: 1,
     aaa100083: 1,
+    portal200001: 1,
   },
   SESSION_MAX_AGE_MS = 216e5,
   ROOT_CODES = {
@@ -539,6 +540,7 @@ function call(e, r, t, n) {
             );
         if (
           a &&
+          !1 !== t.baseFields &&
           ("aaa100028" === i || "aaa100027" === i || l || u) &&
           !t._sessionRetried
         )
@@ -574,6 +576,7 @@ function call(e, r, t, n) {
           );
         if (
           a &&
+          !1 !== t.baseFields &&
           (i === GEO_BLOCKED || l || u) &&
           (t._seedTries || 0) < SEED_RESCUE_ROUNDS
         ) {
@@ -697,10 +700,24 @@ function seedIsUsable(e) {
     !seedIsDead(e)
   );
 }
-function usableSeeds() {
-  for (var e = [], r = 0; r < seedPool.length; r++)
-    seedIsUsable(seedPool[r]) && e.push(seedPool[r]);
-  return e;
+function usableSeeds(includeExpired) {
+  for (var e = [], a = [], r = 0; r < seedPool.length; r++) {
+    var s = seedPool[r];
+    if (s && trim(s.userId) && trim(s.userToken) && !seedIsDead(s)) {
+      a.push(s);
+      if (
+        !(
+          "number" == typeof s.exp &&
+          s.exp > 0 &&
+          1e3 * s.exp - Date.now() < SEED_MIN_LIFE_MS
+        )
+      ) {
+        e.push(s);
+      }
+    }
+  }
+  if (e.length) return e;
+  return includeExpired ? a : [];
 }
 function storeSeeds(e) {
   for (var r = Date.now(), t = [], n = [], s = 0; s < e.length; s++) {
@@ -728,21 +745,272 @@ function storeSeeds(e) {
   ((seedPool = l.slice(0, SEED_MAX)),
     writeJsonSafe(SEED_FILE, { at: (seedsAt = r), seeds: seedPool }));
 }
+var proxyMintInflight = !1,
+  lastProxyMintAt = 0;
+function mintSeedViaLatamProxy(cb) {
+  cb = cb || function () {};
+  if (proxyMintInflight || Date.now() - lastProxyMintAt < 25e3) {
+    return cb(new Error("mint en curso o reciente"));
+  }
+  proxyMintInflight = !0;
+  lastProxyMintAt = Date.now();
+  console.log("[magis] pool de semillas agotado; acuñando sesión fresca vía proxy regional...");
+  var proxyUrls = [
+    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=7000&country=CO,MX,PE,EC,BR,BO,UY,PY,PA,CR,GT,DO,VE,HN,SV,NI&ssl=all",
+    "https://proxylist.geonode.com/api/proxy-list?country=CO&protocols=http%2Chttps&limit=40",
+    "https://proxylist.geonode.com/api/proxy-list?country=MX&protocols=http%2Chttps&limit=40",
+    "https://proxylist.geonode.com/api/proxy-list?country=PE&protocols=http%2Chttps&limit=40",
+    "https://proxylist.geonode.com/api/proxy-list?country=EC&protocols=http%2Chttps&limit=40",
+    "https://proxylist.geonode.com/api/proxy-list?country=BR&protocols=http%2Chttps&limit=40",
+  ];
+  var rem = proxyUrls.length,
+    candidates = [];
+  function fetchList(u, doneList) {
+    var req = https.get(u, { timeout: 6e3, rejectUnauthorized: !1 }, function (res) {
+      var chunks = [];
+      res.on("data", function (c) {
+        chunks.push(c);
+      });
+      res.on("end", function () {
+        doneList(null, Buffer.concat(chunks).toString("utf8"));
+      });
+    });
+    req.on("error", function (e) {
+      doneList(e, "");
+    });
+    req.on("timeout", function () {
+      try {
+        req.abort();
+      } catch (e) {}
+      doneList(new Error("timeout"), "");
+    });
+  }
+  function postViaHttpProxy(proxyStr, apiPath, bodyObj, pCb) {
+    var parts = String(proxyStr || "").split(":"),
+      pHost = parts[0],
+      pPort = parseInt(parts[1], 10);
+    if (!pHost || !pPort) return pCb(new Error("invalid proxy"));
+    var enc;
+    try {
+      enc = encryptBody(JSON.stringify(bodyObj));
+    } catch (e) {
+      return pCb(e);
+    }
+    var finished = !1,
+      targetHost = HOSTS[0] || "mptec.dhkrxuzcy.com";
+    function fin(err, data) {
+      if (!finished) {
+        finished = !0;
+        pCb(err, data);
+      }
+    }
+    var req = http.request(
+      {
+        host: pHost,
+        port: pPort,
+        method: "POST",
+        path: "http://" + targetHost + "/api/portalCore/" + apiPath,
+        headers: {
+          Host: targetHost,
+          apk: APP_ID,
+          apkVer: APK_VER_HEADER,
+          spkgVer: SPKG_VER,
+          "User-Agent": USER_AGENT,
+          "Content-Type": CONTENT_TYPE,
+          "Content-Length": Buffer.byteLength(enc),
+          Connection: "close",
+        },
+        timeout: 4500,
+      },
+      function (res) {
+        var chunks = [];
+        res.on("data", function (c) {
+          chunks.push(c);
+        });
+        res.on("end", function () {
+          try {
+            var j = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if ("0" !== String(j.returnCode))
+              return fin(new Error(String(j.returnCode)));
+            var dec = JSON.parse(decryptBlob(j.data));
+            fin(null, dec);
+          } catch (e) {
+            fin(e);
+          }
+        });
+      }
+    );
+    req.on("error", fin);
+    req.on("timeout", function () {
+      try {
+        req.abort();
+      } catch (e) {}
+      fin(new Error("timeout"));
+    });
+    req.write(enc);
+    req.end();
+  }
+  function makeBaseDev(snVal) {
+    var d = {},
+      k;
+    for (k in DEVICE_FIXED)
+      Object.prototype.hasOwnProperty.call(DEVICE_FIXED, k) &&
+        (d[k] = DEVICE_FIXED[k]);
+    d.apkVersion = APK_VERSION;
+    d.sysVersion = SPKG_VER;
+    d.appId = APP_ID;
+    d.sn = snVal || "";
+    return d;
+  }
+  function makeSnPayload() {
+    var p = makeBaseDev(""),
+      k;
+    for (k in FINGERPRINT_FIXED)
+      Object.prototype.hasOwnProperty.call(FINGERPRINT_FIXED, k) &&
+        (p[k] = FINGERPRINT_FIXED[k]);
+    p.androidId = randomHex(8);
+    p.cpuId = randomHex(8);
+    p.serialNumber = randomHex(8);
+    p.etheMac = randomHex(6).replace(/(..)(?=.)/g, "$1:");
+    p.gatewayMac = randomHex(6).replace(/(..)(?=.)/g, "$1:");
+    p.wifiMac = randomHex(6).replace(/(..)(?=.)/g, "$1:");
+    return p;
+  }
+  function runCandidates(list) {
+    var idx = 0,
+      active = 0,
+      minted = [];
+    function finishAll() {
+      proxyMintInflight = !1;
+      if (minted.length) {
+        var combined = minted.concat(usableSeeds(!0));
+        storeSeeds(combined);
+        console.log(
+          "[magis] acuñadas " +
+            minted.length +
+            " semillas frescas locales (12h TTL)"
+        );
+        return cb(null, minted);
+      }
+      cb(new Error("no se pudo acuñar semilla vía proxy"));
+    }
+    function next() {
+      if (minted.length >= 3 || (idx >= list.length && 0 === active)) {
+        if (0 === active) return finishAll();
+        return;
+      }
+      while (active < 35 && idx < list.length && minted.length < 3) {
+        (function (p) {
+          active++;
+          postViaHttpProxy(p, "v3/snToken", makeSnPayload(), function (e1, r1) {
+            if (e1 || !r1 || !r1.snToken || minted.length >= 3) {
+              active--;
+              return next();
+            }
+            var sn = trim(r1.sn);
+            sn ||
+              (sn = crypto
+                .createHash("md5")
+                .update(trim(r1.snToken) + SNTOKEN_SALT)
+                .digest("hex"));
+            sn = String(sn).toLowerCase();
+            var actP = makeBaseDev(sn);
+            actP.snToken = trim(r1.snToken);
+            actP.authVersion = "";
+            actP.authCode = "";
+            actP.preCode = "";
+            actP.macAddr = FIXED_MAC;
+            actP.reserve1 = "";
+            actP.openNum = 4;
+            actP.channel = "default";
+            actP.matadata = "";
+            actP.signdata = "";
+            postViaHttpProxy(p, "v8/active", actP, function (e2, r2) {
+              active--;
+              if (!e2 && r2 && trim(r2.userId) && trim(r2.userToken)) {
+                var seedObj = {
+                  sn: sn,
+                  userId: trim(r2.userId),
+                  userToken: trim(r2.userToken),
+                  exp: Math.floor(Date.now() / 1e3) + 43200,
+                };
+                minted.push(seedObj);
+                console.log(
+                  "[magis] semilla fresca acuñada vía " +
+                    p +
+                    " (userId=" +
+                    seedObj.userId +
+                    ")"
+                );
+              }
+              next();
+            });
+          });
+        })(list[idx++]);
+      }
+    }
+    next();
+  }
+  proxyUrls.forEach(function (u) {
+    fetchList(u, function (err, textData) {
+      if (!err && textData) {
+        if (0 === textData.trim().indexOf("{")) {
+          try {
+            var j = JSON.parse(textData);
+            if (j && Array.isArray(j.data)) {
+              j.data.forEach(function (x) {
+                x && x.ip && x.port && candidates.push(x.ip + ":" + x.port);
+              });
+            }
+          } catch (e) {}
+        } else {
+          textData.split(/\r?\n/).forEach(function (l) {
+            var s = l.trim();
+            /^[\d.]+:\d+$/.test(s) && candidates.push(s);
+          });
+        }
+      }
+      if (0 === --rem) {
+        var seen = {},
+          uniq = [];
+        candidates.forEach(function (c) {
+          seen[c] || ((seen[c] = !0), uniq.push(c));
+        });
+        if (!uniq.length) {
+          proxyMintInflight = !1;
+          return cb(new Error("sin proxies candidatos"));
+        }
+        runCandidates(uniq.slice(0, 260));
+      }
+    });
+  });
+}
 function refreshSeeds(e) {
   if (((e = e || function () {}), seedInflight)) seedWaiters.push(e);
   else {
     var r = Date.now();
-    if (seedPool.length && seedsAt && r - seedsAt < SEED_REFRESH_COOLDOWN_MS)
+    if (
+      usableSeeds().length > 0 &&
+      seedPool.length &&
+      seedsAt &&
+      r - seedsAt < SEED_REFRESH_COOLDOWN_MS
+    )
       return e(null, !1);
-    if (lastSeedFailure && r - lastSeedFailure < SEED_FAILED_COOLDOWN_MS)
+    if (
+      usableSeeds().length > 0 &&
+      lastSeedFailure &&
+      r - lastSeedFailure < SEED_FAILED_COOLDOWN_MS
+    )
       return e(null, !1);
     seedInflight = !0;
-    var t = url.parse(SEED_URL);
+    var fullSeedUrl =
+      SEED_URL + (SEED_URL.indexOf("?") === -1 ? "?" : "&") + "_t=" + Date.now();
+    var t = url.parse(fullSeedUrl);
     ((t.method = "GET"),
       (t.rejectUnauthorized = !1),
       (t.headers = { "User-Agent": "XuperTV/webOS" }),
       dnsx.prepare(t, function (e, r) {
-        if (e) return n(e);
+        if (e) return tryMintFallback(e);
         var t;
         r.rejectUnauthorized = !1;
         try {
@@ -750,43 +1018,54 @@ function refreshSeeds(e) {
             if (200 !== e.statusCode)
               return (
                 e.resume(),
-                n(new Error("semillas HTTP " + e.statusCode))
+                tryMintFallback(new Error("semillas HTTP " + e.statusCode))
               );
             var r = [];
             (e.on("data", function (e) {
               r.push(e);
             }),
               e.on("error", function (e) {
-                n(e);
+                tryMintFallback(e);
               }),
               e.on("end", function () {
                 var e;
                 try {
                   e = JSON.parse(Buffer.concat(r).toString("utf8"));
                 } catch (e) {
-                  return n(e);
+                  return tryMintFallback(e);
                 }
                 var t = e && e.seeds ? e.seeds : e;
                 if (!t || !t.length)
-                  return n(new Error("lista de semillas vacía"));
-                (storeSeeds(t),
-                  console.log(
-                    "[magis] semillas actualizadas: " + seedPool.length
-                  ),
-                  n(null));
+                  return tryMintFallback(new Error("lista de semillas vacía"));
+                storeSeeds(t);
+                console.log(
+                  "[magis] semillas actualizadas: " + seedPool.length + " (utilizables: " + usableSeeds().length + ")"
+                );
+                if (!usableSeeds().length) {
+                  return tryMintFallback(null);
+                }
+                n(null);
               }));
           });
         } catch (e) {
-          return n(e);
+          return tryMintFallback(e);
         }
         (t.on("error", function (e) {
-          n(e);
+          tryMintFallback(e);
         }),
           t.setTimeout(6e3, function () {
-            (t.abort(), n(new Error("timeout de semillas")));
+            (t.abort(), tryMintFallback(new Error("timeout de semillas")));
           }),
           t.end());
       }));
+  }
+  function tryMintFallback(prevErr) {
+    mintSeedViaLatamProxy(function (mErr, minted) {
+      if (!mErr && minted && minted.length) {
+        return n(null);
+      }
+      n(prevErr || mErr);
+    });
   }
   function n(r) {
     ((seedInflight = !1),
@@ -802,6 +1081,9 @@ function refreshSeeds(e) {
 }
 function pickSeed(e) {
   var r = usableSeeds();
+  if (!r.length) {
+    r = usableSeeds(!0);
+  }
   if (!r.length) return null;
   for (var t = r.length - 1; t > 0; t--) {
     var n = Math.floor(Math.random() * (t + 1)),
@@ -830,9 +1112,15 @@ function rescueSeed(e, r) {
   var t = Date.now();
   function n() {
     var t = pickSeed(e);
-    return t
-      ? ((e[seedIdentity(t)] = !0), adoptSeed(t), r(null, t))
-      : r(new Error("sin semillas disponibles"));
+    if (t) {
+      return ((e[seedIdentity(t)] = !0), adoptSeed(t), r(null, t));
+    }
+    mintSeedViaLatamProxy(function () {
+      var t2 = pickSeed(e);
+      return t2
+        ? ((e[seedIdentity(t2)] = !0), adoptSeed(t2), r(null, t2))
+        : r(new Error("sin semillas disponibles"));
+    });
   }
   if (!!(
     seedPool.length &&
@@ -1095,6 +1383,7 @@ function itemFromAsset(e, r, t) {
 }
 var treeCache = {},
   itemCache = {},
+  detailCache = {},
   searchCache = {},
   slbCache = null;
 function pruneCache(cache, maxEntries, ttlMs) {
@@ -1321,6 +1610,10 @@ function search(e, r, t) {
 function detail(e, r, t) {
   var n = trim(e);
   if (!n) return r(new Error("falta contentId"));
+  var dCached = detailCache[n];
+  if (dCached && Date.now() - dCached.at < TREE_TTL) {
+    return r(null, dCached.data);
+  }
   ensureSession(function (e) {
     if (e) return r(e);
     var cached = itemCache[n] || null;
@@ -1411,7 +1704,10 @@ function detail(e, r, t) {
               m[p] &&
                 trim(m[p].contentId) &&
                 f.push({ id: trim(m[p].contentId), number: m[p].seasonNumber });
-          r(null, { item: i, episodes: l, seasons: f });
+          var resObj = { item: i, episodes: l, seasons: f };
+          detailCache[n] = { at: Date.now(), data: resObj };
+          pruneCache(detailCache, 120, TREE_TTL);
+          r(null, resObj);
         }
       );
     };
@@ -1496,8 +1792,8 @@ function getSlb(e) {
     return e(null, slbCache.slb);
   firstCall(
     [
-      { path: "v14/getSlbInfo", bean: slbBean() },
       { path: "v15/getSlbInfo", bean: slbBean() },
+      { path: "v14/getSlbInfo", bean: slbBean() },
     ],
     function (r, t) {
       return r

@@ -3,5 +3,10 @@
   "version": "3.1.13",
   "description": "XuperTV portal catalog and playback resolver",
   "main": "index.js",
-  "private": true
+  "private": true,
+  "scripts": {
+    "start": "node standalone-server.js",
+    "export-strm": "node export-strm.js",
+    "test": "node --check standalone-server.js && node --check export-strm.js && node --check index.js"
+  }
 }

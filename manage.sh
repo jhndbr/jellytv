@@ -37,7 +37,7 @@ cmd_start() {
   fuser -k 8787/tcp 2>/dev/null || true
   fuser -k "${WEB_PORT}/tcp" 2>/dev/null || true
 
-  echo "[*] Iniciando XuperTV Backend + Media Center..."
+  echo "[*] Iniciando XuperTV Backend..."
   cd "$DIR"
   setsid node "$DIR/standalone-server.js" </dev/null >"$LOG_FILE" 2>&1 &
   local pid=$!
@@ -126,10 +126,7 @@ cmd_urls() {
   echo "     -> Sintonizador HDHomeRun (Live TV)   : http://${ip}:${WEB_PORT}"
   echo "     -> Sintonizador M3U (Live TV)         : http://${ip}:${WEB_PORT}/playlist.m3u"
   echo ""
-  echo "  2. WEB APP DIRECTA (Navegador de PC o Smart TV):"
-  echo "     -> http://${ip}:${WEB_PORT}"
-  echo ""
-  echo "  3. EXPORTAR / ACTUALIZAR PELÍCULAS Y SERIES (.strm):"
+  echo "  2. EXPORTAR / ACTUALIZAR PELÍCULAS Y SERIES (.strm):"
   echo "     -> Ejecuta: ./manage.sh export-strm"
   echo "================================================================="
 }
