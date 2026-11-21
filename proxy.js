@@ -16,13 +16,22 @@ var http = require("http"),
   port = 0,
   httpAgent = new http.Agent({
     keepAlive: !0,
-    maxSockets: 4,
+    maxSockets: 32,
     keepAliveMsecs: 15e3,
   }),
   httpsAgent = new https.Agent({
     keepAlive: !0,
-    maxSockets: 4,
+    maxSockets: 32,
     keepAliveMsecs: 15e3,
+    rejectUnauthorized: !1,
+  }),
+  liveHttpAgent = new http.Agent({
+    keepAlive: !1,
+    maxSockets: 64,
+  }),
+  liveHttpsAgent = new https.Agent({
+    keepAlive: !1,
+    maxSockets: 64,
     rejectUnauthorized: !1,
   }),
   activeToken = null,
@@ -260,10 +269,12 @@ function mediaRequest(e, t, r, n) {
     h = u && "80" === o.port ? 443 : o.port || d;
   (p.Host = o.host || s + (h !== d ? ":" + h : ""));
   var ag = upstream.agentFor(l, a, h);
-  /* Mantener el pool moderado de la ruta directa de 2.2.45: evita crear un
-     socket por cada segmento HLS sin almacenar segmentos ni alterar sus
-     timestamps. Los reintentos de red siguen bajo control de forward(). */
-  ag || (ag = l ? httpsAgent : httpAgent);
+  if (!ag) {
+    ag = e.isLive ? (l ? liveHttpsAgent : liveHttpAgent) : (l ? httpsAgent : httpAgent);
+  }
+  if (e.isLive) {
+    p.Connection = "close";
+  }
   return {
     secure: l,
     options: {
@@ -458,9 +469,47 @@ function noteHls(lines, is247, outText) {
   while (stats.hls.length > 6) stats.hls.shift();
 }
 function rewriteHlsManifest(e, t, r, is247, isFirst, state) {
-  var n = String(e || "")
+  var rawLines = String(e || "")
     .replace(/^\uFEFF/, "")
     .split(/\r?\n/);
+  /* Si es un manifiesto maestro que ofrece una variante combinada con vídeo y
+     audio muxados (como tracks-v1a1 en TvPlus) y al mismo tiempo pistas de
+     audio separadas (#EXT-X-MEDIA:TYPE=AUDIO) o variantes de solo audio, el
+     demuxer HLS de FFmpeg (Jellyfin) descarga todos los sub-manifiestos y
+     segmentos por duplicado y sufre saltos de secuencia. Simplificamos el
+     maestro dejando únicamente las variantes con vídeo y sin grupo AUDIO
+     redundante para que FFmpeg lea un único flujo continuo. */
+  var hasMuxedVideoVariant = !1;
+  for (var mi = 0; mi < rawLines.length; mi++) {
+    if (/tracks-v\d+a\d+/i.test(rawLines[mi] || "")) {
+      hasMuxedVideoVariant = !0;
+      break;
+    }
+  }
+  var n = [];
+  if (hasMuxedVideoVariant) {
+    var skipNextUri = !1;
+    for (var mj = 0; mj < rawLines.length; mj++) {
+      var ml = rawLines[mj] || "";
+      if (skipNextUri) {
+        skipNextUri = !1;
+        if (ml && "#" !== ml.charAt(0)) continue;
+      }
+      if (0 === ml.indexOf("#EXT-X-MEDIA:") && /TYPE=AUDIO/i.test(ml)) {
+        continue;
+      }
+      if (0 === ml.indexOf("#EXT-X-STREAM-INF:")) {
+        if (!/RESOLUTION=/i.test(ml) && !/avc1|hvc1|hev1|mp4v/i.test(ml)) {
+          skipNextUri = !0;
+          continue;
+        }
+        ml = ml.replace(/,AUDIO="[^"]*"/g, "").replace(/AUDIO="[^"]*",?/g, "");
+      }
+      n.push(ml);
+    }
+  } else {
+    n = rawLines;
+  }
   for (var o = 0; o < n.length; o++) {
     var s = n[o];
     if (s) {
@@ -683,7 +732,7 @@ function forward(e, t, r, n) {
               "Cache-Control": l
                 ? "no-cache, no-store"
                 : "private, max-age=120",
-              Connection: "keep-alive",
+              Connection: "close",
             };
           if (
             (o.headers["content-length"] &&

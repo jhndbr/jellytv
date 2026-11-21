@@ -6,7 +6,7 @@ services:
     network_mode: "host"
     environment:
       - TZ=America/Argentina/Buenos_Aires
-      - JELLYFIN_PublishedServerUrl=http://192.168.0.122:8096
+      - JELLYFIN_PublishedServerUrl=${JELLYFIN_PUBLISHED_URL:-http://192.168.0.14:8096}
     volumes:
       - ./jellyfin/config:/config
       - ./jellyfin/cache:/cache
