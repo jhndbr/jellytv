@@ -1,0 +1,11 @@
+{
+  "name": "livetv-app",
+  "version": "1.0.0",
+  "description": "Live TV Hub (PPV API + TV Argentina + Deportes TvPlus) para Smart TV, PC y Celular",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --check server.js && node --check lib/ppv.js && node --check lib/argentina.js"
+  }
+}

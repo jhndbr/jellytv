@@ -283,17 +283,39 @@ function buildMetaTags(it) {
   return lines.join("\n");
 }
 
+function collectMultipleRoots(roots, cb) {
+  var allItems = [];
+  var seen = {};
+  var rIdx = 0;
+  function nextRoot() {
+    if (rIdx >= roots.length) return cb(null, allItems);
+    var root = roots[rIdx++];
+    collectCatalog(root, function (err, items) {
+      if (!err && Array.isArray(items)) {
+        for (var i = 0; i < items.length; i++) {
+          var it = items[i];
+          if (!it || !it.id || seen[it.id]) continue;
+          seen[it.id] = true;
+          allItems.push(it);
+        }
+      }
+      nextRoot();
+    });
+  }
+  nextRoot();
+}
+
 function exportMovies(cb) {
   var moviesDir = path.join(OUT_DIR, "Movies");
   ensureDir(moviesDir);
   callApi("prewarm", {}, function () {
-    collectCatalog("movies", function (err, items) {
+    collectMultipleRoots(["movies", "featured", "kids", "anime", "free"], function (err, items) {
       if (err) return cb(err);
       var count = 0;
       var usedNames = {};
       for (var i = 0; i < items.length; i++) {
         var it = items[i];
-        if (!it || !it.id || it.kind === "serie") continue;
+        if (!it || !it.id || it.kind === "serie" || it.type === "teleplay" || it.volumeCount > 1) continue;
         var parsedTitle = parseSeriesTitleAndSeason(it.title);
         var yearVal = (it.year && /^\d{4}$/.test(it.year)) ? it.year : parsedTitle.yearInTitle;
         var yearSuffix = yearVal ? " (" + yearVal + ")" : "";
@@ -335,7 +357,7 @@ function exportMovies(cb) {
 function exportSeries(cb) {
   var showsDir = path.join(OUT_DIR, "Shows");
   ensureDir(showsDir);
-  collectCatalog("series", function (err, items) {
+  collectMultipleRoots(["series", "anime", "kids", "featured", "free"], function (err, items) {
     if (err) return cb(err);
     var seriesList = items.filter(function (x) {
       return x && x.id && (x.kind === "serie" || x.type === "teleplay" || x.volumeCount > 1);

@@ -1,11 +1,13 @@
 "use strict";
 
 /**
- * Lanzador Standalone + Servidor LAN + Web UI + M3U + HDHomeRun (Plex/Jellyfin) + Exportador STRM (Jellyfin/Kodi)
- * No modifica los archivos originales del servicio webOS.
+ * XuperTV VOD Backend (Solo Películas y Series para Jellyfin / Kodi)
+ * Expone /vod/:id/stream.mp4, /vod.m3u, /series.m3u y /api/* en el puerto 8920.
+ * TV en vivo fue separado en su propio proyecto independiente: ./livetv-app
  */
 
 var http = require("http");
+var https = require("https");
 var net = require("net");
 var os = require("os");
 var urlmod = require("url");
@@ -100,30 +102,16 @@ if (!fs.existsSync(localFfmpeg)) {
   }
 }
 
-// 6. Cargar módulos originales
+// 6. Cargar módulos originales (solo VOD)
 var magis = require("./magis");
-var tvplus = require("./tvplus");
 var proxy = require("./proxy");
-require("./index.js");
-
-var brokenChannels = {
-  beinsportsxtra: true,
-  aztecadeportes: true,
-  movistarligadecampeones: true,
-  espn5mexico: true,
-};
-
-function getTvPlusList() {
-  if (!tvplus) return [];
-  var list = Array.isArray(tvplus.channels)
-    ? tvplus.channels
-    : typeof tvplus.channels === "function"
-    ? tvplus.channels()
-    : [];
-  return list.filter(function (c) {
-    return c && c.code && !brokenChannels[c.code];
-  });
+var upstream = null;
+try { upstream = require("./upstream"); } catch (e) {}
+if (process.env.UPSTREAM_PROXY && upstream && upstream.configure) {
+  upstream.configure(process.env.UPSTREAM_PROXY);
+  console.log("[vod] Upstream proxy configurado desde UPSTREAM_PROXY");
 }
+require("./index.js");
 
 function rewriteLocalhost(obj, hostHeader) {
   var targetHost = (hostHeader || LAN_IP).split(":")[0] || LAN_IP;
@@ -151,7 +139,7 @@ function callApi(cmd, payload, cb) {
       }
     });
   });
-  req.setTimeout(45000, function () {
+  req.setTimeout(22000, function () {
     if (finished) return;
     finished = true;
     cb(new Error("La API tardó demasiado en responder"));
@@ -461,7 +449,11 @@ loadHome('movies');
 var vodResolveCache = {};
 var VOD_RESOLVE_TTL = 10 * 60 * 1000;
 
-// 8. Servidor principal (M3U Live + M3U VOD + Emulador HDHomeRun para Plex/Jellyfin)
+function isSessionOrGeoError(errText) {
+  return /portal100024|portal200001|aaa100027|aaa100028|aaa100080|aaa100082|aaa100083|tard[oó] demasiado|bloqueo regional/i.test(String(errText || ""));
+}
+
+// 8. Servidor principal (Solo VOD: Películas y Series para Jellyfin / Kodi)
 var webServer = http.createServer(function (req, res) {
   var u = urlmod.parse(req.url, true);
   var pathname = u.pathname || "/";
@@ -469,15 +461,35 @@ var webServer = http.createServer(function (req, res) {
   var baseOrigin = "http://" + hostHeader;
 
   if (pathname === "/" || pathname === "/index.html") {
-    res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-    return res.end(JSON.stringify({ returnValue: false, errorText: "Frontend disabled" }));
+    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    return res.end(JSON.stringify({
+      service: "jellytv-vod",
+      mode: "movies-and-series-only",
+      endpoints: {
+        health: baseOrigin + "/health",
+        vodM3u: baseOrigin + "/vod.m3u",
+        seriesM3u: baseOrigin + "/series.m3u",
+        vodStream: baseOrigin + "/vod/<contentId>/stream.mp4",
+      },
+      liveTvProject: "http://" + LAN_IP + ":8930",
+    }));
   }
 
-  // Canales deportivos TvPlus
-  if (pathname === "/api/tvplusChannels") {
-    var chs = getTvPlusList();
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    return res.end(JSON.stringify({ returnValue: true, channels: chs }));
+  if (pathname === "/health") {
+    return callApi("ping", {}, function (err, data) {
+      res.writeHead(err ? 502 : 200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end(JSON.stringify(err ? { ok: false, error: err.message } : {
+        ok: true,
+        version: data.version,
+        uptime: data.uptime,
+        session: data.session,
+        seeds: data.seeds,
+        upstreamProxy: data.upstreamProxy,
+      }));
+    });
   }
 
   // Proxy de comandos de API con reescritura a IP LAN y soporte AAC
@@ -506,88 +518,7 @@ var webServer = http.createServer(function (req, res) {
     });
   }
 
-  // =========================================================================
-  // EMULADOR HDHOMERUN PARA PLEX / JELLYFIN / EMBY (Live TV Tuner)
-  // =========================================================================
-  if (pathname === "/discover.json") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({
-      FriendlyName: "XuperTV HDHomeRun",
-      Manufacturer: "Silicondust",
-      ModelNumber: "HDTC-2US",
-      FirmwareName: "hdhomeruntc_atsc",
-      TunerCount: 4,
-      FirmwareVersion: "20200101",
-      DeviceID: "12345678",
-      DeviceAuth: "xuper123",
-      BaseURL: baseOrigin,
-      LineupURL: baseOrigin + "/lineup.json"
-    }));
-  }
-
-  if (pathname === "/lineup_status.json") {
-    res.writeHead(200, { "Content-Type": "application/json" });
-    return res.end(JSON.stringify({
-      ScanInProgress: 0,
-      ScanPossible: 1,
-      Source: "Cable",
-      SourceList: ["Cable"]
-    }));
-  }
-
-  if (pathname === "/lineup.json") {
-    var lineup = [];
-    var sportsList = getTvPlusList();
-    for (var sIdx = 0; sIdx < sportsList.length; sIdx++) {
-      lineup.push({
-        GuideNumber: String(100 + sIdx),
-        GuideName: sportsList[sIdx].name,
-        URL: baseOrigin + "/live/tvplus:" + encodeURIComponent(sportsList[sIdx].code) + "/stream.m3u8"
-      });
-    }
-    return callApi("liveChannels", { pageNum: 1, pageSize: 200 }, function (err, data) {
-      var list = (data && data.channels) || [];
-      for (var j = 0; j < list.length; j++) {
-        lineup.push({
-          GuideNumber: String(200 + j),
-          GuideName: list[j].name,
-          URL: baseOrigin + "/live/" + encodeURIComponent(list[j].channelCode) + "/stream.m3u8"
-        });
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(lineup));
-    });
-  }
-
-  // =========================================================================
-  // LISTAS M3U (TV EN VIVO Y PELÍCULAS VOD) PARA KODI / JELLYFIN / SMART TV
-  // =========================================================================
-  if (pathname === "/playlist.m3u") {
-    var lines = ["#EXTM3U"];
-    var sports = getTvPlusList();
-    for (var i = 0; i < sports.length; i++) {
-      lines.push('#EXTINF:-1 tvg-chno="' + (100 + i) + '" group-title="Deportes TvPlus",' + sports[i].name);
-      lines.push(baseOrigin + "/live/tvplus:" + encodeURIComponent(sports[i].code) + "/stream.m3u8");
-    }
-    return callApi("liveChannels", { pageNum: 1, pageSize: 200 }, function (err, data) {
-      var list = (data && data.channels) || [];
-      for (var j = 0; j < list.length; j++) {
-        var c = list[j];
-        var logoAttr = c.logo ? ' tvg-logo="' + c.logo + '"' : "";
-        lines.push('#EXTINF:-1 tvg-chno="' + (200 + j) + '"' + logoAttr + ' group-title="TV en Vivo",' + c.name);
-        lines.push(baseOrigin + "/live/" + encodeURIComponent(c.channelCode) + "/stream.m3u8");
-      }
-      var body = lines.join("\n") + "\n";
-      res.writeHead(200, {
-        "Content-Type": "audio/x-mpegurl; charset=utf-8",
-        "Content-Disposition": 'inline; filename="playlist.m3u"',
-        "Access-Control-Allow-Origin": "*",
-      });
-      res.end(body);
-    });
-  }
-
-  // Lista M3U de Películas (VOD) para Kodi / VLC / IPTV Smarters / Jellyfin
+  // Lista M3U de Películas (VOD) para Kodi / VLC / Jellyfin
   if (pathname === "/vod.m3u") {
     return callApi("home", { root: "movies", pageNum: 1 }, function (err, data) {
       var lines = ["#EXTM3U"];
@@ -610,7 +541,7 @@ var webServer = http.createServer(function (req, res) {
     });
   }
 
-  // Lista M3U de Series: Android TV/ExoPlayer necesita una entrada distinta por episodio.
+  // Lista M3U de Series: una entrada por episodio.
   if (pathname === "/series.m3u") {
     return callApi("home", { root: "series", pageNum: 1 }, function (err, data) {
       if (err) {
@@ -651,25 +582,8 @@ var webServer = http.createServer(function (req, res) {
   }
 
   // =========================================================================
-  // ENDPOINTS DINÁMICOS DE RESOLUCIÓN AL VUELO (/live/... y /vod/...)
+  // RESOLUCIÓN AL VUELO DE PELÍCULAS Y SERIES (/vod/:id/stream.mp4)
   // =========================================================================
-  var liveMatch = /^\/live\/([^\/]+)\/stream\.m3u8$/.exec(pathname);
-  if (liveMatch) {
-    var code = decodeURIComponent(liveMatch[1]);
-    return callApi("resolveLive", { channelCode: code }, function (err, data) {
-      if (err || !data || !data.proxyPath) {
-        res.writeHead(502, { "Content-Type": "text/plain" });
-        return res.end("Error resolviendo canal: " + ((data && data.errorText) || (err && err.message) || "sin señal"));
-      }
-      var rewritten = rewriteLocalhost(data, hostHeader);
-      res.writeHead(302, {
-        Location: rewritten.proxyPath,
-        "Access-Control-Allow-Origin": "*",
-      });
-      res.end();
-    });
-  }
-
   var vodMatch = /^\/vod\/([^\/]+)\/stream\.(mp4|ts)$/.exec(pathname);
   if (vodMatch) {
     var contentId = decodeURIComponent(vodMatch[1]);
@@ -691,10 +605,16 @@ var webServer = http.createServer(function (req, res) {
         res.writeHead(302, { Location: rw.proxyPath, "Access-Control-Allow-Origin": "*" });
         return res.end();
       }
+      var errMsg = (err && err.message) || (data && data.errorText) || "Error resolviendo VOD";
+      if (isSessionOrGeoError(errMsg)) {
+        console.error("[vod] fallo de sesión/región (sin reintento lento):", errMsg);
+        res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
+        return res.end("Sesión del portal no disponible temporalmente: " + errMsg);
+      }
       return callApi("resolveSmooth", { contentId: contentId, seriesContentId: seriesContentId, container: "mp4", audioPreference: "es-lat" }, function (err2, data2) {
         if (err2 || !data2 || !data2.proxyPath) {
-          res.writeHead(502, { "Content-Type": "text/plain" });
-          return res.end("Error resolviendo VOD");
+          res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+          return res.end("Error resolviendo VOD: " + ((err2 && err2.message) || (data2 && data2.errorText) || errMsg));
         }
         vodResolveCache[cacheKey] = { at: Date.now(), data: data2, isRelay: true };
         var rw2 = rewriteLocalhost(data2, hostHeader);
@@ -713,10 +633,9 @@ var webServer = http.createServer(function (req, res) {
 
 webServer.listen(WEB_PORT, "0.0.0.0", function () {
   console.log("=================================================================");
-  console.log("  XUPERTV BACKEND ACTIVO");
-  console.log("  - Lista M3U Live TV       : http://" + LAN_IP + ":" + WEB_PORT + "/playlist.m3u");
+  console.log("  JELLYTV VOD BACKEND ACTIVO (Solo Películas y Series)");
+  console.log("  - Estado / Health         : http://" + LAN_IP + ":" + WEB_PORT + "/health");
   console.log("  - Lista M3U Películas VOD : http://" + LAN_IP + ":" + WEB_PORT + "/vod.m3u");
   console.log("  - Lista M3U Series        : http://" + LAN_IP + ":" + WEB_PORT + "/series.m3u");
-  console.log("  - Sintonizador HDHomeRun  : http://" + LAN_IP + ":" + WEB_PORT);
   console.log("=================================================================");
 });

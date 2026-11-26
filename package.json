@@ -1,7 +1,7 @@
 {
   "name": "com.webosflux.xuptertv.fidelity.service",
-  "version": "3.1.13",
-  "description": "XuperTV portal catalog and playback resolver",
+  "version": "3.1.86",
+  "description": "XuperTV VOD catalog and Jellyfin Movies/Series resolver",
   "main": "index.js",
   "private": true,
   "scripts": {
