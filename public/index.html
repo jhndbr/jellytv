@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10131a">
+  <title>JellyTV — Cine, Series & Cast a TV</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&family=Roboto:wght@400;500;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..700,0..1,-50..200" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1" defer></script>
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <!-- Material 3 Navigation Rail / Expandable Drawer (Desktop) -->
+    <aside class="md-rail" id="md-rail" aria-label="Navegación principal">
+      <div class="md-rail-top">
+        <button type="button" class="md-icon-btn md-rail-toggle" id="rail-toggle-btn" title="Expandir / contraer menú" aria-label="Expandir o contraer menú">
+          <span class="ms">menu</span>
+        </button>
+        <button type="button" class="md-brand" id="brand-btn" title="Ir al inicio">
+          <span class="md-brand-mark">
+            <span class="ms filled">play_arrow</span>
+          </span>
+          <span class="md-brand-name">Jelly<span>TV</span></span>
+        </button>
+      </div>
+
+      <nav class="md-rail-nav" id="main-nav" aria-label="Secciones">
+        <button type="button" class="md-rail-item active" data-view="home" title="Inicio">
+          <span class="md-rail-indicator"><span class="ms">home</span></span>
+          <span class="md-rail-label">Inicio</span>
+        </button>
+        <button type="button" class="md-rail-item md-rail-featured" data-view="catalogs" title="Plataformas y Rankings">
+          <span class="md-rail-indicator"><span class="ms">auto_awesome</span></span>
+          <span class="md-rail-label">Plataformas</span>
+        </button>
+        <button type="button" class="md-rail-item" data-view="movies" title="Películas">
+          <span class="md-rail-indicator"><span class="ms">movie</span></span>
+          <span class="md-rail-label">Películas</span>
+        </button>
+        <button type="button" class="md-rail-item" data-view="series" title="Series">
+          <span class="md-rail-indicator"><span class="ms">live_tv</span></span>
+          <span class="md-rail-label">Series</span>
+        </button>
+        <button type="button" class="md-rail-item" data-view="anime" title="Anime">
+          <span class="md-rail-indicator"><span class="ms">animation</span></span>
+          <span class="md-rail-label">Anime</span>
+        </button>
+        <button type="button" class="md-rail-item" data-view="kids" title="Infantil">
+          <span class="md-rail-indicator"><span class="ms">child_care</span></span>
+          <span class="md-rail-label">Infantil</span>
+        </button>
+        <button type="button" class="md-rail-item" data-view="explore" title="Explorar A–Z">
+          <span class="md-rail-indicator"><span class="ms">explore</span></span>
+          <span class="md-rail-label">Explorar</span>
+        </button>
+
+        <div class="md-rail-divider" role="separator"></div>
+
+        <button type="button" class="md-rail-item" data-view="mylist" title="Mi Lista">
+          <span class="md-rail-indicator"><span class="ms">bookmark</span></span>
+          <span class="md-rail-label">Mi Lista</span>
+        </button>
+      </nav>
+
+      <div class="md-rail-footer">
+        <button type="button" class="md-rail-item" id="theme-toggle-btn" title="Cambiar contraste de superficie (Oscuro / OLED)">
+          <span class="md-rail-indicator"><span class="ms" id="theme-toggle-icon">contrast</span></span>
+          <span class="md-rail-label" id="theme-toggle-label">OLED</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Column -->
+    <div class="app-content-col">
+      <!-- Material 3 Top App Bar (Clean, Search-First + Live TV Status) -->
+      <header class="md-topbar" id="md-topbar">
+        <div class="md-topbar-mobile-brand">
+          <button type="button" class="md-brand" id="brand-btn-mobile" title="Ir al inicio">
+            <span class="md-brand-mark">
+              <span class="ms filled">play_arrow</span>
+            </span>
+            <span class="md-brand-name">Jelly<span>TV</span></span>
+          </button>
+        </div>
+
+        <div class="md-search-wrap" id="search-wrap">
+          <form class="md-search-bar" id="search-form" role="search">
+            <span class="ms md-search-icon" aria-hidden="true">search</span>
+            <input id="search-input" type="search" placeholder="Buscar películas, series, actores..." autocomplete="off" aria-label="Buscar títulos">
+            <kbd class="md-kbd" id="search-kbd" aria-hidden="true">/</kbd>
+            <button type="button" class="md-search-clear hidden" id="search-clear-btn" aria-label="Limpiar búsqueda">
+              <span class="ms">close</span>
+            </button>
+            <button type="submit" class="md-search-submit" aria-label="Buscar">
+              <span class="ms">arrow_forward</span>
+            </button>
+          </form>
+          <div class="md-search-popover hidden" id="search-popover" role="listbox" aria-label="Búsquedas recientes"></div>
+        </div>
+
+        <div class="md-topbar-actions">
+          <button type="button" class="md-tonal-btn md-cast-btn" id="open-cast-btn" title="Dispositivos TV en tu red (Google TV, Samsung, Roku)">
+            <span class="ms" id="cast-nav-icon">cast</span>
+            <span id="cast-nav-label">TVs</span>
+            <span class="md-cast-count hidden" id="cast-count-badge">0</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Mobile Secondary Category Ribbon (Anime / Infantil / Explorar) -->
+      <div class="md-mobile-subnav" id="mobile-subnav" aria-label="Más secciones">
+        <button type="button" class="md-filter-chip" data-view="anime"><span class="ms">animation</span>Anime</button>
+        <button type="button" class="md-filter-chip" data-view="kids"><span class="ms">child_care</span>Infantil</button>
+        <button type="button" class="md-filter-chip" data-view="explore"><span class="ms">explore</span>Explorar A–Z</button>
+      </div>
+
+      <main id="app-main" class="md-main">
+        <section id="hero" class="md-hero hidden" aria-label="Destacados"></section>
+        <section id="platform-strip" class="md-platform-strip hidden" aria-label="Plataformas"></section>
+        <section id="catalog-bar" class="md-surface-panel hidden"></section>
+        <section id="explore-bar" class="md-surface-panel hidden"></section>
+        <section id="filter-bar" class="md-chip-bar hidden"></section>
+        <div id="status-bar" class="md-status-bar hidden"></div>
+        <section id="content-root"></section>
+        <div id="load-more-wrap" class="md-load-more hidden">
+          <button type="button" id="load-more-btn" class="md-tonal-btn md-btn-lg">
+            <span class="ms">expand_more</span>
+            <span>Cargar más títulos</span>
+          </button>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Material 3 Bottom Navigation Bar (Mobile) -->
+  <nav class="md-bottom-nav" id="mobile-nav" aria-label="Navegación móvil">
+    <button type="button" class="md-bottom-item active" data-view="home">
+      <span class="md-bottom-pill"><span class="ms">home</span></span>
+      <span>Inicio</span>
+    </button>
+    <button type="button" class="md-bottom-item" data-view="catalogs">
+      <span class="md-bottom-pill"><span class="ms">auto_awesome</span></span>
+      <span>Plataformas</span>
+    </button>
+    <button type="button" class="md-bottom-item" data-view="movies">
+      <span class="md-bottom-pill"><span class="ms">movie</span></span>
+      <span>Películas</span>
+    </button>
+    <button type="button" class="md-bottom-item" data-view="series">
+      <span class="md-bottom-pill"><span class="ms">live_tv</span></span>
+      <span>Series</span>
+    </button>
+    <button type="button" class="md-bottom-item" data-view="mylist">
+      <span class="md-bottom-pill"><span class="ms">bookmark</span></span>
+      <span>Mi Lista</span>
+    </button>
+  </nav>
+
+  <!-- Scroll to top M3 FAB -->
+  <button type="button" class="md-scroll-fab hidden" id="scroll-top-btn" title="Volver arriba" aria-label="Volver arriba">
+    <span class="ms">arrow_upward</span>
+  </button>
+
+  <!-- Material 3 Dialog: Detalles -->
+  <div id="detail-modal" class="md-dialog-wrap hidden" role="dialog" aria-modal="true" aria-label="Detalles del título">
+    <div class="md-scrim" id="detail-backdrop"></div>
+    <div class="md-dialog md-dialog-detail">
+      <button type="button" class="md-icon-btn md-dialog-close" id="detail-close" aria-label="Cerrar">
+        <span class="ms">close</span>
+      </button>
+      <div id="detail-body"></div>
+    </div>
+  </div>
+
+  <!-- Reproductor Cinema (HLS + VA-API) -->
+  <div id="player-overlay" class="player-overlay hidden" role="dialog" aria-modal="true" aria-label="Reproductor de video">
+    <div class="player-top">
+      <div class="player-meta">
+        <button type="button" class="md-icon-btn" id="player-close" title="Volver (Esc)">
+          <span class="ms">arrow_back</span>
+        </button>
+        <div class="player-meta-text">
+          <div id="player-title" class="player-title">Reproduciendo...</div>
+          <div id="player-subtitle" class="player-subtitle"></div>
+        </div>
+      </div>
+      <div class="player-badges">
+        <span id="player-codec-badge" class="md-badge-tonal"></span>
+        <button type="button" class="md-filled-btn md-btn-sm" id="player-cast-btn" title="Enviar a tu TV">
+          <span class="ms">cast</span>
+          <span>Enviar a TV</span>
+        </button>
+        <button type="button" class="md-tonal-btn md-btn-sm hidden" id="player-eps-toggle">
+          <span class="ms">playlist_play</span>
+          <span>Episodios</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="player-stage" id="player-stage">
+      <video id="video" playsinline crossorigin="anonymous"></video>
+      <div id="player-loading" class="player-loading hidden">
+        <div class="md-spinner"></div>
+        <div id="player-loading-text">Preparando transmisión...</div>
+      </div>
+      <div id="player-error" class="player-error hidden"></div>
+      <aside id="player-eps-drawer" class="eps-drawer hidden">
+        <div class="eps-drawer-head">
+          <span>Episodios</span>
+          <button type="button" class="md-icon-btn" id="player-eps-close" aria-label="Cerrar lista">
+            <span class="ms">close</span>
+          </button>
+        </div>
+        <div id="player-eps-list" class="eps-drawer-list"></div>
+      </aside>
+    </div>
+
+    <div class="player-controls">
+      <div class="seek-row">
+        <span id="time-current" class="time-label">00:00</span>
+        <input id="seek-slider" type="range" min="0" max="100" value="0" step="1" class="md-slider" aria-label="Progreso de reproducción">
+        <span id="time-total" class="time-label">00:00</span>
+      </div>
+      <div class="controls-row">
+        <div class="controls-group">
+          <button type="button" class="md-icon-btn md-icon-primary" id="btn-play-pause" title="Reproducir / Pausar (Espacio)">
+            <span class="ms filled" id="btn-play-pause-icon">play_arrow</span>
+          </button>
+          <button type="button" class="md-icon-btn" id="btn-back-15" title="Retroceder 15s (←)">
+            <span class="ms">replay_10</span>
+          </button>
+          <button type="button" class="md-icon-btn" id="btn-fwd-15" title="Adelantar 15s (→)">
+            <span class="ms">forward_10</span>
+          </button>
+          <button type="button" class="md-tonal-btn md-btn-sm hidden" id="btn-next-ep" title="Siguiente episodio">
+            <span class="ms">skip_next</span><span>Siguiente</span>
+          </button>
+          <button type="button" class="md-icon-btn" id="btn-mute" title="Silenciar (M)">
+            <span class="ms" id="btn-mute-icon">volume_up</span>
+          </button>
+          <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="1" class="md-slider md-vol-slider" title="Volumen" aria-label="Volumen">
+        </div>
+
+        <div class="controls-group">
+          <label class="md-select-field hidden" id="res-wrap" title="Resolución de salida">
+            <span class="ms">hd</span>
+            <select id="res-select"></select>
+          </label>
+          <label class="md-select-field hidden" id="quality-wrap" title="Fuente de video">
+            <span class="ms">tune</span>
+            <select id="quality-select"></select>
+          </label>
+          <label class="md-select-field hidden" id="audio-wrap" title="Pista de audio">
+            <span class="ms">audiotrack</span>
+            <select id="audio-select"></select>
+          </label>
+          <label class="md-select-field" title="Subtítulos">
+            <span class="ms">subtitles</span>
+            <select id="sub-select">
+              <option value="-1">Sin subtítulos</option>
+            </select>
+          </label>
+          <button type="button" class="md-icon-btn" id="btn-fullscreen" title="Pantalla completa (F)">
+            <span class="ms">fullscreen</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Material 3 Dialog: Selector Automático de TVs -->
+  <div id="cast-modal" class="md-dialog-wrap hidden" role="dialog" aria-modal="true" aria-label="Enviar a Televisor">
+    <div class="md-scrim" id="cast-backdrop"></div>
+    <div class="md-dialog md-dialog-cast">
+      <button type="button" class="md-icon-btn md-dialog-close" id="cast-close" aria-label="Cerrar">
+        <span class="ms">close</span>
+      </button>
+      <div class="md-dialog-content">
+        <div class="cast-dialog-head">
+          <div class="cast-dialog-icon">
+            <span class="ms">cast</span>
+          </div>
+          <div class="cast-dialog-titles">
+            <h2>Enviar a Televisor</h2>
+            <p id="cast-modal-sub">Detección automática en tu red Wi-Fi (Google TV, Samsung y Roku)</p>
+          </div>
+          <button type="button" class="md-tonal-btn md-btn-sm" id="cast-scan-btn">
+            <span class="ms">refresh</span>
+            <span>Buscar</span>
+          </button>
+        </div>
+
+        <div id="cast-scan-progress" class="md-linear-progress hidden">
+          <div class="md-linear-bar"></div>
+        </div>
+
+        <div class="cast-compat-row">
+          <span class="md-tv-chip chromecast"><span class="ms">cast</span>Google TV / Cast</span>
+          <span class="md-tv-chip dlna"><span class="ms">tv</span>Samsung Smart TV</span>
+          <span class="md-tv-chip roku"><span class="ms">connected_tv</span>Roku TV / Stick</span>
+        </div>
+
+        <div id="cast-devices-list" class="cast-devices-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Material 3 Control Flotante de TV (Minimizable a Extended FAB Pill) -->
+  <div id="cast-dock" class="md-cast-dock hidden" role="region" aria-label="Control de transmisión en TV">
+    <!-- Modo Minimizado (Extended FAB Pill) -->
+    <div class="md-cast-mini" id="cast-mini-bar">
+      <div class="md-cast-mini-left" id="cast-expand-trigger" title="Expandir controles de TV">
+        <span class="cast-eq" id="mini-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+        <img id="mini-poster" class="md-cast-mini-poster hidden" alt="">
+        <div class="md-cast-mini-text">
+          <div class="md-cast-mini-title" id="mini-title">Enviando...</div>
+          <div class="md-cast-mini-sub" id="mini-sub">TV</div>
+        </div>
+      </div>
+      <div class="md-cast-mini-actions">
+        <button type="button" class="md-icon-btn md-icon-sm" id="mini-play-pause" title="Pausar / Reanudar">
+          <span class="ms filled" id="mini-play-icon">pause</span>
+        </button>
+        <button type="button" class="md-icon-btn md-icon-sm hidden" id="mini-next-ep" title="Siguiente episodio">
+          <span class="ms">skip_next</span>
+        </button>
+        <button type="button" class="md-icon-btn md-icon-sm" id="dock-expand-btn" title="Expandir panel">
+          <span class="ms">keyboard_arrow_up</span>
+        </button>
+      </div>
+      <div class="md-cast-mini-progress"><div class="md-cast-mini-progress-fill" id="mini-progress-fill"></div></div>
+    </div>
+
+    <!-- Modo Expandido (Material 3 Elevated Media Sheet) -->
+    <div class="md-cast-full" id="cast-full-panel">
+      <div class="cast-dock-header">
+        <div class="cast-dock-info">
+          <img id="dock-poster" class="cast-dock-poster hidden" alt="">
+          <div class="cast-dock-titles">
+            <div class="cast-dock-top-line">
+              <span class="md-live-chip" id="dock-device-badge">
+                <span class="cast-live-dot"></span>
+                <span id="dock-device-text">TV</span>
+              </span>
+              <span class="md-next-chip hidden" id="dock-upnext-badge"></span>
+            </div>
+            <div class="cast-dock-title" id="dock-title">Enviando...</div>
+            <div class="cast-dock-sub" id="dock-sub"></div>
+          </div>
+        </div>
+        <div class="cast-dock-win-actions">
+          <button type="button" class="md-filter-chip hidden" id="dock-autonext-btn" title="Avanzar automáticamente al siguiente episodio">
+            <span class="ms">autoplay</span>
+            <span id="dock-autonext-label">Auto-siguiente</span>
+          </button>
+          <button type="button" class="md-tonal-btn md-btn-sm" id="dock-minimize-btn" title="Minimizar panel">
+            <span class="ms">keyboard_arrow_down</span>
+            <span>Minimizar</span>
+          </button>
+          <button type="button" class="md-danger-btn md-btn-sm" id="dock-stop" title="Detener reproducción en TV">
+            <span class="ms">stop</span>
+            <span>Detener</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="cast-dock-controls-row">
+        <div class="cast-dock-controls">
+          <button type="button" class="md-icon-btn hidden" id="dock-prev-ep" title="Episodio anterior">
+            <span class="ms">skip_previous</span>
+          </button>
+          <button type="button" class="md-icon-btn" id="dock-back-15" title="Retroceder 15s">
+            <span class="ms">replay_10</span>
+          </button>
+          <button type="button" class="md-icon-btn md-icon-primary" id="dock-play-pause" title="Pausar / Reanudar">
+            <span class="ms filled" id="dock-play-icon">pause</span>
+          </button>
+          <button type="button" class="md-icon-btn" id="dock-fwd-15" title="Adelantar 15s">
+            <span class="ms">forward_10</span>
+          </button>
+          <button type="button" class="md-icon-btn hidden" id="dock-next-ep" title="Siguiente episodio">
+            <span class="ms">skip_next</span>
+          </button>
+        </div>
+
+        <div class="cast-dock-controls">
+          <label class="md-select-field" id="dock-res-wrap" title="Calidad de envío">
+            <span class="ms">hd</span>
+            <select id="dock-res-select">
+              <option value="0">Auto</option>
+              <option value="1080">1080p</option>
+              <option value="720">720p</option>
+              <option value="480">480p</option>
+            </select>
+          </label>
+          <label class="md-select-field hidden" id="dock-audio-wrap" title="Audio">
+            <span class="ms">audiotrack</span>
+            <select id="dock-audio-select"></select>
+          </label>
+          <label class="md-select-field hidden" id="dock-sub-wrap" title="Subtítulos">
+            <span class="ms">subtitles</span>
+            <select id="dock-sub-select"><option value="-1">Off</option></select>
+          </label>
+          <div class="dock-vol-wrap">
+            <span class="ms dock-vol-icon">volume_up</span>
+            <input id="dock-vol" type="range" min="0" max="1" step="0.05" value="1" class="md-slider md-vol-slider" title="Volumen TV" aria-label="Volumen TV">
+          </div>
+        </div>
+      </div>
+
+      <div class="cast-dock-seek">
+        <span id="dock-time-cur" class="time-label">00:00</span>
+        <input id="dock-seek" type="range" min="0" max="100" value="0" step="1" class="md-slider" aria-label="Progreso en TV">
+        <span id="dock-time-tot" class="time-label">--:--</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Material 3 Snackbar -->
+  <div id="toast" class="md-snackbar hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

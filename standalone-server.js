@@ -1,9 +1,12 @@
 "use strict";
 
 /**
- * XuperTV VOD Backend (Solo Películas y Series para Jellyfin / Kodi)
- * Expone /vod/:id/stream.mp4, /vod.m3u, /series.m3u y /api/* en el puerto 8920.
- * TV en vivo fue separado en su propio proyecto independiente: ./livetv-app
+ * JellyTV — Plataforma Web Nativa (v4.0)
+ * Backend unificado en proceso:
+ *  - Catálogo VOD directo (magis + proxy + dnsx) con caché y deduplicación en vuelo
+ *  - Catálogos estilo Stremio (Cinemeta + Netflix, Prime, HBO/Max, Disney+, Paramount+, Apple TV+, Hulu, Peacock)
+ *  - Streaming profesional HLS (VA-API / Direct Copy + ffprobe + Content-Length/Range) y Samsung DLNA MPEG-TS
+ *  - Cast automático a Google TV, Samsung Smart TV y Roku con Auto-Siguiente Episodio
  */
 
 var http = require("http");
@@ -13,22 +16,25 @@ var os = require("os");
 var urlmod = require("url");
 var fs = require("fs");
 var path = require("path");
+var crypto = require("crypto");
+var zlib = require("zlib");
 var Module = require("module");
 
-// 1. Detectar IP local de la red (LAN)
+var pkg = require("./package.json");
+var STARTED_AT = Date.now();
+
+// 1. Detectar IP LAN principal
 function getLanIp() {
   if (process.env.LAN_IP) return process.env.LAN_IP;
   var ifaces = os.networkInterfaces();
   var keys = Object.keys(ifaces);
   for (var i = 0; i < keys.length; i++) {
     var name = keys[i];
-    if (/^(lo|docker|br-|veth|virbr|tun|tap)/i.test(name)) continue;
+    if (/^(lo|docker|br-|veth|virbr|tun|tap|wg)/i.test(name)) continue;
     var list = ifaces[name] || [];
     for (var j = 0; j < list.length; j++) {
       var addr = list[j];
-      if (addr && addr.family === "IPv4" && !addr.internal) {
-        return addr.address;
-      }
+      if (addr && addr.family === "IPv4" && !addr.internal) return addr.address;
     }
   }
   return "127.0.0.1";
@@ -37,8 +43,11 @@ function getLanIp() {
 var LAN_IP = getLanIp();
 var WEB_PORT = parseInt(process.env.WEB_PORT, 10) || 8920;
 
-// 2. Interceptar server.listen("127.0.0.1") para que todos los servidores internos (API 8910, Proxy HLS, Relay 8787)
-//    escuchen en "0.0.0.0" y sean accesibles desde la Smart TV, Jellyfin, Plex o Kodi en la red local.
+// Aumentar sockets globales para concurrencia en catálogos y CDN
+http.globalAgent.maxSockets = 48;
+https.globalAgent.maxSockets = 48;
+
+// 2. Exponer proxy interno en 0.0.0.0 para que TVs en LAN también puedan acceder si hace falta
 var origListen = net.Server.prototype.listen;
 net.Server.prototype.listen = function () {
   var args = Array.prototype.slice.call(arguments);
@@ -48,582 +57,1567 @@ net.Server.prototype.listen = function () {
   return origListen.apply(this, args);
 };
 
-// 3. Al cargar proxy.js y ffmpeg-relay.js en memoria, sustituir el host "127.0.0.1" de las URLs generadas
-//    por la IP LAN real, para que los manifiestos .m3u8, segmentos HLS y subtítulos tengan Content-Length exacto
-//    y sean reproducibles desde cualquier TV, celular, Jellyfin, Plex o Kodi en la red local.
-//    Además, aseguramos que los segmentos lleven sufijo .ts o .m3u8 para que el FFmpeg de Jellyfin no los rechace por allowed_segment_extensions.
+// 3. Parches en memoria para magis.js y proxy.js (estabilidad CDN, concurrencia, tolerancia DPI)
 var origCompile = Module.prototype._compile;
 Module.prototype._compile = function (content, filename) {
-  if (filename && (filename.indexOf("proxy.js") !== -1 || filename.indexOf("ffmpeg-relay.js") !== -1)) {
+  if (filename && filename.indexOf("magis.js") !== -1) {
+    content = content.replace(
+      /return\s+(\w+)\s*=\s*\1\.replace\(\/\^http:\\\/\\\/\/i\s*,\s*"https:\/\/"\)\s*,\s*\/\^https:\\\/\\\/\/\.test\(\1\)\?\1:"https:\/\/"\+\1/,
+      'return /^https?:\\/\\//i.test($1) ? $1 : "http://" + $1'
+    );
+  }
+  if (filename && filename.indexOf("proxy.js") !== -1) {
     content = content
       .replace(/http:\/\/127\.0\.0\.1:/g, "http://" + LAN_IP + ":")
       .replace(/HOST\s*=\s*"127\.0\.0\.1"/g, 'HOST = "' + LAN_IP + '"')
       .replace(/MAX_TOKENS\s*=\s*6/g, "MAX_TOKENS = 2000")
+      .replace(/maxSockets\s*:\s*4\b/g, "maxSockets: 48")
+      .replace(/Connection\s*:\s*"keep-alive"/g, 'Connection: "close"')
       .replace(
-        '/hls/" + e + "/" + base64Url(urlmod.resolve(t, r))',
-        '/hls/" + e + "/" + base64Url(urlmod.resolve(t, r)) + (/\\.ts(\\?|$)/i.test(r) ? ".ts" : /\\.m3u8(\\?|$)/i.test(r) ? ".m3u8" : "")'
+        /\/hls\/"\s*\+\s*(\w+)\s*\+\s*"\/"\s*\+\s*base64Url\(urlmod\.resolve\((\w+)\s*,\s*(\w+)\)\)/,
+        '/hls/" + $1 + "/" + base64Url(urlmod.resolve($2, $3)) + (/\\.ts(\\?|$)/i.test($3) ? ".ts" : /\\.m3u8(\\?|$)/i.test($3) ? ".m3u8" : "")'
       )
       .replace(
-        'var o = /^\\/hls\\/([a-f0-9]{24})\\/([A-Za-z0-9_-]+)$/.exec(',
-        'var o = /^\\/hls\\/([a-f0-9]{24})\\/([A-Za-z0-9_-]+?)(?:\\.(?:ts|m3u8))?$/.exec('
+        /\/\^\\\/hls\\\/\(\[a-f0-9\]\{24\}\)\\\/\(\[A-Za-z0-9_-\]\+\)\$\/\.exec\(/,
+        '/^\\/hls\\/([a-f0-9]{24})\\/([A-Za-z0-9_-]+?)(?:\\.(?:ts|m3u8))?$/.exec('
       )
       .replace(
-        "activeToken !== n && (killActiveStreams(), (activeToken = n));",
-        "activeToken = n;"
+        /activeToken\s*!==\s*(\w+)\s*&&\s*\(killActiveStreams\(\)\s*,\s*\(?activeToken\s*=\s*\1\)?\);/,
+        "activeToken = $1;"
+      )
+      .replace(
+        /(\w+)\.url\s*=\s*\1\.url\.replace\(\/\^https:\\\/\\\/\/i\s*,\s*"http:\/\/"\)\s*,\s*\1\.resolvedIp\s*=\s*""/,
+        '$1.url = $1.url.replace(/^https:\\/\\//i, "http://"), $1._maskSni = false, $1.resolvedIp = ""'
+      )
+      .replace(
+        /"HEAD"===(\w+)\.method\)return (\w+)\.writeHead\((\w+)\.statusCode\|\|200,(\w+)\),\2\.end\(\),void \3\.resume\(\)/,
+        '"HEAD"===$1.method)return ($2.headersSent||$2.finished?void 0:($2.writeHead($3.statusCode||200,$4),$2.end())),void $3.resume()'
+      )
+      .replace(
+        /(\w+)\.writeHead\((\w+)\.statusCode\|\|200,(\w+)\),\2\.on\("error",function\(\)\{p\(\)\}\),\2\.pipe\(\1\)/,
+        'if($1.headersSent||$1.finished){try{$2.resume()}catch(err){}return}$1.writeHead($2.statusCode||200,$3),$2.on("error",function(){p()}),$2.pipe($1)'
       );
   }
   return origCompile.call(this, content, filename);
 };
 
-// 4. Mock de "webos-service"
-var origLoad = Module._load;
-Module._load = function (request, parent, isMain) {
-  if (request === "webos-service") {
-    return function MockWebOSService(name) {
-      this.name = name;
-      this.register = function () {};
-    };
-  }
-  return origLoad.apply(this, arguments);
-};
-
-// 5. Enlace simbólico automático a ffmpeg del sistema si no existe ./ffmpeg
+// 4. Asegurar enlace simbólico ./ffmpeg -> sistema
 var localFfmpeg = path.join(__dirname, "ffmpeg");
 if (!fs.existsSync(localFfmpeg)) {
   var sysPaths = ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/bin/ffmpeg"];
   for (var s = 0; s < sysPaths.length; s++) {
     if (fs.existsSync(sysPaths[s])) {
-      try {
-        fs.symlinkSync(sysPaths[s], localFfmpeg);
-        console.log("[standalone] Enlace simbólico a ffmpeg creado -> " + sysPaths[s]);
-      } catch (e) {}
+      try { fs.symlinkSync(sysPaths[s], localFfmpeg); } catch (e) {}
       break;
     }
   }
 }
 
-// 6. Cargar módulos originales (solo VOD)
+// 5. Cargar módulos directamente en proceso (sin loopback HTTP ni mocks webOS)
 var magis = require("./magis");
 var proxy = require("./proxy");
-var upstream = null;
-try { upstream = require("./upstream"); } catch (e) {}
+var dnsx = require("./dnsx");
+var upstream = require("./upstream");
+var streamEngine = require("./stream-engine");
+var castEngine = require("./cast-engine");
+var catalogEngine = require("./catalog-engine");
+
 if (process.env.UPSTREAM_PROXY && upstream && upstream.configure) {
   upstream.configure(process.env.UPSTREAM_PROXY);
-  console.log("[vod] Upstream proxy configurado desde UPSTREAM_PROXY");
-}
-require("./index.js");
-
-function rewriteLocalhost(obj, hostHeader) {
-  var targetHost = (hostHeader || LAN_IP).split(":")[0] || LAN_IP;
-  var json = JSON.stringify(obj);
-  json = json.replace(/http:\/\/127\.0\.0\.1:(\d+)/g, "http://" + targetHost + ":$1");
-  return JSON.parse(json);
 }
 
-function callApi(cmd, payload, cb) {
-  var q = encodeURIComponent(JSON.stringify(payload || {}));
-  var finished = false;
-  var req = http.get("http://127.0.0.1:8910/" + cmd + "?q=" + q, function (res) {
-    var chunks = [];
-    res.on("data", function (c) {
-      chunks.push(c);
+// Iniciar proxy interno de medios
+proxy.start(function (err) {
+  if (err) console.error("[proxy] error iniciando proxy interno:", err.message);
+});
+
+process.on("uncaughtException", function (e) {
+  console.error("[jellytv] uncaughtException:", (e && e.stack) || e);
+});
+process.on("unhandledRejection", function (e) {
+  console.error("[jellytv] unhandledRejection:", e);
+});
+
+// ============================================================================
+// CAPA DE SERVICIO VOD EN PROCESO + CACHÉ + DEDUPLICACIÓN EN VUELO
+// ============================================================================
+var apiCache = {};
+var apiInFlight = {};
+var API_CACHE_TTLS = {
+  home: 5 * 60 * 1000,
+  detail: 10 * 60 * 1000,
+  search: 3 * 60 * 1000,
+};
+var MAX_API_CACHE = 900;
+
+function attachSubtitles(data) {
+  if (!data || !Array.isArray(data.subtitles) || !data.subtitles.length) return data;
+  data.subtitles = data.subtitles.map(function (sub) {
+    return { lang: sub.lang, format: sub.format, url: proxy.addSubtitle(sub.url) };
+  });
+  return data;
+}
+
+function resolveVodDirect(payload, cb) {
+  var opts = {
+    trackIndex: payload.trackIndex,
+    quality: payload.quality,
+    hevc: payload.hevc,
+    uhd: payload.uhd,
+    title: payload.title || payload.name || "",
+    episodeNumber: payload.episodeNumber || payload.episodeIndex || 0,
+  };
+  magis.resolve(payload.contentId, payload.seriesContentId || "", opts, function (err, a) {
+    if (err || !a || !a.url) {
+      return cb(err || new Error("No se pudo resolver el stream VOD"));
+    }
+    var host = "";
+    try { host = urlmod.parse(a.url || "").hostname || ""; } catch (e) {}
+    dnsx.resolve(host, function (_, dnsRes) {
+      var ip = (dnsRes && dnsRes.ips && dnsRes.ips[0]) || "";
+      proxy.start(function (pErr) {
+        if (pErr) return cb(pErr);
+        var isHls = /\.m3u8($|[?#])/i.test(a.url || "") || /mpegurl/i.test(a.mime || "");
+        var ext = isHls ? "m3u8" : a.mime === "video/mp4" ? "mp4" : "ts";
+        var token = proxy.add(a.url, a.headers, a.duration, ip, a.backupUrls);
+        var out = Object.assign({}, a);
+        out.proxyPath = proxy.baseUrl() + "/media/" + token + "/stream." + ext;
+        out.isHls = isHls;
+        if (isHls && !out.mime) out.mime = "application/x-mpegurl";
+        attachSubtitles(out);
+        out.returnValue = true;
+        cb(null, out);
+      });
     });
-    res.on("end", function () {
-      if (finished) return;
-      finished = true;
-      try {
-        var data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        cb(null, data);
-      } catch (e) {
-        cb(e);
+  });
+}
+
+function callVodRaw(cmd, payload, cb) {
+  payload = payload || {};
+  var done = false;
+  var timer = setTimeout(function () {
+    if (!done) {
+      done = true;
+      cb(new Error("El portal tardó demasiado en responder (" + cmd + ")"));
+    }
+  }, 22000);
+  function fin(err, data) {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    if (err) return cb(err);
+    var resObj = data && typeof data === "object" ? Object.assign({ returnValue: true }, data) : { returnValue: true, value: data };
+    cb(null, resObj);
+  }
+
+  if (cmd === "home") return magis.home(payload.root || "movies", payload.pageNum || 1, fin);
+  if (cmd === "search") return magis.search(payload.value || "", payload.pageNum || 1, fin);
+  if (cmd === "detail") return magis.detail(payload.contentId, fin);
+  if (cmd === "resolve") return resolveVodDirect(payload, fin);
+  fin(new Error("Comando no soportado: " + cmd));
+}
+
+var primaryImageHost = "";
+
+function learnLiveImageHost(items) {
+  if (!Array.isArray(items) || !items.length) return;
+  var counts = {};
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (!it) continue;
+    var u = it.poster || it.backdrop || it.landscape || "";
+    var m = /^https?:\/\/([^\/]+)\/public\/images\//i.exec(String(u));
+    if (m && m[1]) counts[m[1]] = (counts[m[1]] || 0) + 1;
+  }
+  var bestHost = "";
+  var bestCount = 0;
+  Object.keys(counts).forEach(function (h) {
+    if (counts[h] > bestCount) { bestCount = counts[h]; bestHost = h; }
+  });
+  if (bestHost && bestCount >= 5) primaryImageHost = bestHost;
+}
+
+function healImageUrl(rawUrl) {
+  var u = String(rawUrl || "").trim();
+  if (!u) return "";
+  var m = /^https?:\/\/([^\/]+)(\/public\/images\/.+)$/i.exec(u);
+  if (m) {
+    var host = primaryImageHost || m[1];
+    return "https://" + host + m[2];
+  }
+  return u;
+}
+
+function healItemImages(it) {
+  if (!it || typeof it !== "object") return;
+  if (it.poster) it.poster = healImageUrl(it.poster);
+  if (it.backdrop) it.backdrop = healImageUrl(it.backdrop);
+  if (it.landscape) it.landscape = healImageUrl(it.landscape);
+}
+
+function healVodDataImages(data) {
+  if (!data || typeof data !== "object") return;
+  if (Array.isArray(data.items)) data.items.forEach(healItemImages);
+  if (data.item) healItemImages(data.item);
+  if (Array.isArray(data.episodes)) data.episodes.forEach(healItemImages);
+}
+
+catalogEngine.setImageHealer(healImageUrl);
+
+function callVod(cmd, payload, cb) {
+  var ttl = API_CACHE_TTLS[cmd];
+  if (!ttl) return callVodRaw(cmd, payload, cb);
+
+  var key = cmd + ":" + JSON.stringify(payload || {});
+  var cached = apiCache[key];
+  if (cached && Date.now() - cached.at < ttl) {
+    healVodDataImages(cached.data);
+    return process.nextTick(function () { cb(null, cached.data); });
+  }
+  if (apiInFlight[key]) {
+    apiInFlight[key].push(cb);
+    return;
+  }
+  apiInFlight[key] = [cb];
+  callVodRaw(cmd, payload, function (err, data) {
+    var waiters = apiInFlight[key] || [];
+    delete apiInFlight[key];
+    if (!err && data && data.returnValue !== false) {
+      if (cmd === "home" && Array.isArray(data.items)) {
+        learnLiveImageHost(data.items);
       }
+      healVodDataImages(data);
+      apiCache[key] = { at: Date.now(), data: data };
+      if (cmd === "home" && Array.isArray(data.items)) {
+        catalogEngine.indexBackendItems(data.items);
+      }
+    }
+    waiters.forEach(function (fn) { fn(err, data); });
+  });
+}
+
+// ============================================================================
+// PERSISTENCIA LIGERA DE ESTADO DE USUARIO (Seguir viendo + Mi Lista en LAN)
+// ============================================================================
+var USER_STATE_FILE = path.join(__dirname, "user-state.json");
+var userState = { progress: {}, myList: [] };
+var userStateSaveTimer = null;
+
+function loadUserState() {
+  try {
+    if (fs.existsSync(USER_STATE_FILE)) {
+      var parsed = JSON.parse(fs.readFileSync(USER_STATE_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        userState.progress = parsed.progress && typeof parsed.progress === "object" ? parsed.progress : {};
+        userState.myList = Array.isArray(parsed.myList) ? parsed.myList.slice(0, 200) : [];
+      }
+    }
+  } catch (e) {}
+}
+
+function flushUserStateSync() {
+  if (userStateSaveTimer) { clearTimeout(userStateSaveTimer); userStateSaveTimer = null; }
+  try {
+    var entries = Object.entries(userState.progress || {})
+      .sort(function (a, b) { return ((b[1] && b[1].updatedAt) || 0) - ((a[1] && a[1].updatedAt) || 0); })
+      .slice(0, 80);
+    fs.writeFileSync(USER_STATE_FILE, JSON.stringify({
+      progress: Object.fromEntries(entries),
+      myList: (userState.myList || []).slice(0, 200),
+    }, null, 2) + "\n", "utf8");
+  } catch (e) {}
+}
+
+function scheduleUserStateSave() {
+  if (userStateSaveTimer) return;
+  userStateSaveTimer = setTimeout(flushUserStateSync, 2500);
+}
+
+function updateServerProgress(keyId, meta) {
+  if (!keyId || !meta) return;
+  var prev = userState.progress[keyId] || {};
+  userState.progress[keyId] = Object.assign({}, prev, meta, { updatedAt: Date.now() });
+  scheduleUserStateSave();
+}
+
+loadUserState();
+
+// ============================================================================
+// HELPERS HTTP (JSON con Gzip, Estáticos con ETag/HEAD/Gzip, Body seguro)
+// ============================================================================
+var PUBLIC_DIR = path.join(__dirname, "public");
+var MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+};
+
+function sendJson(res, status, obj, req) {
+  var payload = Buffer.from(JSON.stringify(obj), "utf8");
+  var headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Access-Control-Allow-Origin": "*",
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+  };
+  var acceptEnc = req && req.headers && String(req.headers["accept-encoding"] || "");
+  if (payload.length > 1536 && /\bgzip\b/i.test(acceptEnc)) {
+    return zlib.gzip(payload, function (err, gz) {
+      if (err) {
+        res.writeHead(status, headers);
+        return res.end(payload);
+      }
+      headers["Content-Encoding"] = "gzip";
+      headers["Vary"] = "Accept-Encoding";
+      res.writeHead(status, headers);
+      res.end(gz);
     });
+  }
+  res.writeHead(status, headers);
+  res.end(payload);
+}
+
+function readJsonBody(req, cb) {
+  var chunks = [];
+  var total = 0;
+  var tooLarge = false;
+  req.on("data", function (c) {
+    if (tooLarge) return;
+    total += c.length;
+    if (total > 1048576) {
+      tooLarge = true;
+      var err = new Error("Cuerpo JSON demasiado grande (máximo 1MB)");
+      err.statusCode = 413;
+      return cb(err);
+    }
+    chunks.push(c);
   });
-  req.setTimeout(22000, function () {
-    if (finished) return;
-    finished = true;
-    cb(new Error("La API tardó demasiado en responder"));
-    req.destroy(new Error("La API tardó demasiado en responder"));
-  });
-  req.on("error", function (e) {
-    if (!finished) {
-      finished = true;
+  req.on("end", function () {
+    if (tooLarge) return;
+    try {
+      var raw = Buffer.concat(chunks).toString("utf8");
+      cb(null, raw ? JSON.parse(raw) : {});
+    } catch (e) {
+      e.statusCode = 400;
       cb(e);
     }
   });
+  req.on("error", function (err) { if (!tooLarge) cb(err); });
 }
 
-// Asegura que la URL de relay de ffmpeg lleve ?aac=1 para que navegadores, Smart TVs, Jellyfin y Plex
-// siempre reciban audio AAC estéreo compatible (evita audio mudo cuando la fuente viene en AC3/EAC3).
-function ensureAacParam(urlStr) {
-  if (!urlStr) return urlStr;
-  if (/:8787\/(s|t)\//.test(urlStr) && urlStr.indexOf("aac=1") === -1) {
-    return urlStr + (urlStr.indexOf("?") === -1 ? "?aac=1" : "&aac=1");
+function serveStaticFile(pathname, req, res) {
+  var rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  var resolved = path.resolve(PUBLIC_DIR, rel);
+  if (resolved !== PUBLIC_DIR && resolved.indexOf(PUBLIC_DIR + path.sep) !== 0) return false;
+  var stat;
+  try {
+    if (!fs.existsSync(resolved)) return false;
+    stat = fs.statSync(resolved);
+    if (!stat.isFile()) return false;
+  } catch (e) {
+    return false;
   }
-  return urlStr;
-}
-
-// 7. Interfaz Web retirada: el servidor expone solo API y formatos compatibles
-// con Jellyfin/Plex/Kodi. El bloque anterior se conserva fuera del codigo activo.
-/*
-<html lang="es">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>XuperTV - Smart TV & Media Center</title>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>
-<script src="https://cdn.jsdelivr.net/npm/mpegts.js@latest/dist/mpegts.js"></script>
-<style>
-  :root { --bg: #0b0e14; --card: #151a24; --accent: #e50914; --text: #f1f5f9; --muted: #94a3b8; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, sans-serif; }
-  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 14px 24px; background: #10141d; border-bottom: 1px solid #1e293b; position: sticky; top: 0; z-index: 20; }
-  .brand { font-size: 1.3rem; font-weight: 800; color: var(--accent); letter-spacing: 0.5px; }
-  .nav { display: flex; gap: 8px; flex-wrap: wrap; }
-  button, .btn { background: #1e293b; color: var(--text); border: 1px solid #334155; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 0.9rem; text-decoration: none; }
-  button.active, button:hover, button:focus { background: var(--accent); border-color: var(--accent); outline: 2px solid #fff; }
-  .search-bar { display: flex; gap: 6px; }
-  input { background: #0f172a; color: #fff; border: 1px solid #334155; padding: 8px 12px; border-radius: 6px; min-width: 220px; }
-  main { padding: 20px 24px; }
-  #player-box { display: none; background: #000; border-radius: 10px; overflow: hidden; margin-bottom: 24px; border: 1px solid #334155; }
-  .player-header { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; background: #111827; flex-wrap: wrap; gap: 8px; }
-  video { width: 100%; max-height: 72vh; background: #000; display: block; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 16px; }
-  .card { background: var(--card); border-radius: 8px; overflow: hidden; cursor: pointer; transition: transform 0.15s; border: 2px solid transparent; display: flex; flex-direction: column; }
-  .card:hover, .card:focus { transform: scale(1.04); border-color: var(--accent); outline: none; }
-  .card img { width: 100%; aspect-ratio: 2/3; object-fit: cover; background: #0f172a; }
-  .card.live img { aspect-ratio: 16/9; object-fit: contain; padding: 12px; }
-  .card-body { padding: 10px; flex: 1; display: flex; flex-direction: column; justify-content: space-between; }
-  .card-title { font-size: 0.92rem; font-weight: 600; line-height: 1.3; margin-bottom: 4px; }
-  .card-meta { font-size: 0.78rem; color: var(--muted); }
-  .status { padding: 14px; color: var(--muted); font-size: 0.95rem; }
-  .m3u-banner { background: #1e293b; padding: 10px 24px; font-size: 0.82rem; color: #cbd5e1; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
-  .m3u-banner code { background: #0f172a; padding: 3px 7px; border-radius: 4px; color: #38bdf8; }
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">XUPERTV MEDIA CENTER</div>
-  <div class="nav">
-    <button onclick="loadHome('movies', this)" class="active">Películas</button>
-    <button onclick="loadHome('series', this)">Series</button>
-    <button onclick="loadHome('anime', this)">Anime</button>
-    <button onclick="loadHome('kids', this)">Infantil</button>
-    <button onclick="loadLiveSports(this)">⚽ Deportes (TvPlus)</button>
-    <button onclick="loadLiveMagis(this)">📺 TV en Vivo (Magis)</button>
-  </div>
-  <div class="search-bar">
-    <input id="q" type="text" placeholder="Buscar película o serie..." onkeydown="if(event.key==='Enter') doSearch()">
-    <button onclick="doSearch()">Buscar</button>
-  </div>
-</header>
-<div class="m3u-banner">
-  <div>
-    TV en Vivo M3U: <code id="m3u-url"></code> &nbsp;|&nbsp;
-    Catálogo VOD M3U: <code id="vod-m3u-url"></code> &nbsp;|&nbsp;
-    Catálogo Series M3U: <code id="series-m3u-url"></code> &nbsp;|&nbsp;
-    Sintonizador Jellyfin/Plex HDHomeRun: <code id="hdhr-url"></code>
-  </div>
-  <div style="display:flex;gap:6px;">
-    <a class="btn" href="/playlist.m3u" target="_blank">Live.m3u</a>
-    <a class="btn" href="/vod.m3u" target="_blank">VOD.m3u</a>
-    <a class="btn" href="/series.m3u" target="_blank">Series.m3u</a>
-  </div>
-</div>
-<main>
-  <div id="player-box">
-    <div class="player-header">
-      <div id="now-playing">Reproduciendo...</div>
-      <div style="display:flex;gap:8px;align-items:center;">
-        <span id="stream-url-label" style="font-size:0.75rem;color:#94a3b8;"></span>
-        <button onclick="closePlayer()">Cerrar ✕</button>
-      </div>
-    </div>
-    <video id="video" controls autoplay playsinline></video>
-    <div id="episodes-bar" style="padding:10px 16px; display:none; gap:8px; flex-wrap:wrap; background:#0f172a;"></div>
-  </div>
-  <div id="status" class="status">Cargando catálogo...</div>
-  <div id="grid" class="grid"></div>
-</main>
-<script>
-document.getElementById('m3u-url').textContent = location.origin + '/playlist.m3u';
-document.getElementById('vod-m3u-url').textContent = location.origin + '/vod.m3u';
-document.getElementById('series-m3u-url').textContent = location.origin + '/series.m3u';
-document.getElementById('hdhr-url').textContent = location.origin;
-
-let hls = null, mpegtsPlayer = null;
-
-function setActive(btn) {
-  if (!btn) return;
-  document.querySelectorAll('.nav button').forEach(b => b.classList.remove('active'));
-  btn.classList.add('active');
-}
-
-async function api(cmd, payload = {}) {
-  const q = encodeURIComponent(JSON.stringify(payload));
-  const r = await fetch('/api/' + cmd + '?q=' + q);
-  return await r.json();
-}
-
-function stopPlayers() {
-  const v = document.getElementById('video');
-  if (hls) { hls.destroy(); hls = null; }
-  if (mpegtsPlayer) { mpegtsPlayer.destroy(); mpegtsPlayer = null; }
-  v.pause();
-  v.removeAttribute('src');
-  v.load();
-}
-
-function closePlayer() {
-  stopPlayers();
-  document.getElementById('player-box').style.display = 'none';
-}
-
-function playUrl(url, title, isHls) {
-  stopPlayers();
-  const box = document.getElementById('player-box');
-  const v = document.getElementById('video');
-  v.muted = false;
-  v.volume = 1.0;
-  box.style.display = 'block';
-  document.getElementById('now-playing').textContent = title || 'Reproduciendo';
-  document.getElementById('stream-url-label').textContent = url;
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-
-  if (isHls || url.includes('.m3u8')) {
-    if (window.Hls && Hls.isSupported()) {
-      hls = new Hls({ enableWorker: true, lowLatencyMode: false });
-      hls.loadSource(url);
-      hls.attachMedia(v);
-      hls.on(Hls.Events.MANIFEST_PARSED, () => v.play().catch(()=>{}));
-    } else {
-      v.src = url;
-      v.play().catch(()=>{});
+  var etag = '"' + stat.size.toString(16) + "-" + Math.floor(stat.mtimeMs).toString(16) + '"';
+  if (req && req.headers["if-none-match"] === etag) {
+    res.writeHead(304, { ETag: etag, "Cache-Control": "no-cache" });
+    res.end();
+    return true;
+  }
+  var ext = path.extname(resolved).toLowerCase();
+  var contentType = MIME_TYPES[ext] || "application/octet-stream";
+  fs.readFile(resolved, function (err, body) {
+    if (err) {
+      if (!res.headersSent) res.writeHead(500);
+      return res.end();
     }
-  } else if (/\.ts(\?|$)/i.test(url) && window.mpegts && mpegts.isSupported()) {
-    mpegtsPlayer = mpegts.createPlayer({ type: 'mse', isLive: false, url: url });
-    mpegtsPlayer.attachMediaElement(v);
-    mpegtsPlayer.load();
-    mpegtsPlayer.play().catch(()=>{});
-  } else {
-    v.src = url;
-    v.play().catch(()=>{});
-  }
-}
-
-async function openItem(item) {
-  const st = document.getElementById('status');
-  const epBar = document.getElementById('episodes-bar');
-  epBar.style.display = 'none';
-  epBar.innerHTML = '';
-
-  if (item.kind === 'serie' || item.type === 'teleplay') {
-    st.textContent = 'Cargando episodios de ' + item.title + '...';
-    const det = await api('detail', { contentId: item.id });
-    const eps = (det && det.episodes) || [];
-    if (eps.length) {
-      st.textContent = item.title + ' (' + eps.length + ' episodios)';
-      epBar.style.display = 'flex';
-      document.getElementById('player-box').style.display = 'block';
-      eps.forEach(ep => {
-        const b = document.createElement('button');
-        b.textContent = 'Ep ' + ep.number + (ep.title ? ': ' + ep.title : '');
-        b.onclick = () => resolveVod(ep.id, item.id, item.title + ' - Ep ' + ep.number);
-        epBar.appendChild(b);
+    var headers = {
+      "Content-Type": contentType,
+      "Cache-Control": "no-cache",
+      ETag: etag,
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (req && req.method === "HEAD") {
+      headers["Content-Length"] = body.length;
+      res.writeHead(200, headers);
+      return res.end();
+    }
+    var compressible = /\.(html|js|css|svg|json)$/.test(ext);
+    var acceptEnc = req && req.headers && String(req.headers["accept-encoding"] || "");
+    if (compressible && body.length > 1024 && /\bgzip\b/i.test(acceptEnc)) {
+      return zlib.gzip(body, function (gErr, gz) {
+        if (gErr) {
+          res.writeHead(200, headers);
+          return res.end(body);
+        }
+        headers["Content-Encoding"] = "gzip";
+        headers["Vary"] = "Accept-Encoding";
+        res.writeHead(200, headers);
+        res.end(gz);
       });
-      resolveVod(eps[0].id, item.id, item.title + ' - Ep ' + eps[0].number);
+    }
+    res.writeHead(200, headers);
+    res.end(body);
+  });
+  return true;
+}
+
+function parseDurationSec(dur) {
+  if (!dur) return 0;
+  if (typeof dur === "number" && dur > 0) return Math.floor(dur);
+  var s = String(dur).trim();
+  var hms = /^(\d{1,2}):(\d{2}):(\d{2})$/.exec(s);
+  if (hms) return Number(hms[1]) * 3600 + Number(hms[2]) * 60 + Number(hms[3]);
+  var ms = /^(\d{1,2}):(\d{2})$/.exec(s);
+  if (ms) return Number(ms[1]) * 60 + Number(ms[2]);
+  var n = Number(s);
+  if (!isNaN(n) && n > 0) return n > 300 ? Math.floor(n) : Math.floor(n * 60);
+  return 0;
+}
+
+// ============================================================================
+// GESTIÓN DE STREAMS WEB Y SESIÓN DE CAST A TV (CON AUTO-SIGUIENTE EPISODIO)
+// ============================================================================
+var webStreamCache = {};
+var WEB_STREAM_TTL = 45 * 60 * 1000;
+var dlnaStreams = {};
+var DLNA_STREAM_TTL = 45 * 60 * 1000;
+var activeCast = null;
+var castOpSeq = 0;
+var lastCastStopAt = 0;
+var lastStoppedDeviceId = "";
+
+function buildResolvedStreamEntry(data, cb) {
+  var codec = String(data.codec || (data.selectedTrack && data.selectedTrack.codec) || "");
+  var mime = String(data.mime || "");
+  var isHevcHint = /hevc|h\.?265|hvc1/i.test(codec + " " + mime);
+  var localProxy = String(data.proxyPath).replace("http://" + LAN_IP + ":", "http://127.0.0.1:");
+  var fallbackAudios = streamEngine.parseAudioTracksString(data.audio);
+  var subs = (data.subtitles || []).map(function (s, idx) {
+    var subUrl = String(s.url || "").replace("http://" + LAN_IP + ":", "http://127.0.0.1:");
+    return {
+      index: idx,
+      lang: s.lang || "es",
+      label: streamEngine.langLabel(s.lang || "es"),
+      url: "/sub?url=" + encodeURIComponent(subUrl),
+    };
+  });
+
+  // Inspección rápida con ffprobe para conocer códec real, 10-bit, altura, duración y pistas reales
+  streamEngine.probeStream(localProxy, function (_, probe) {
+    var audioTracks = probe && probe.audioTracks && probe.audioTracks.length ? probe.audioTracks : fallbackAudios;
+    var entry = {
+      at: Date.now(),
+      proxyPath: localProxy,
+      url: data.url,
+      codec: (probe && probe.videoCodec ? probe.videoCodec.toUpperCase() : codec) || "H264",
+      videoCodec: (probe && probe.videoCodec) || "",
+      is10Bit: !!(probe && probe.is10Bit),
+      width: (probe && probe.width) || 0,
+      height: (probe && probe.height) || 0,
+      mime: mime,
+      isHevc: (probe && probe.videoCodec ? probe.videoCodec !== "h264" : isHevcHint),
+      duration: (probe && probe.duration > 0 ? probe.duration : Number(data.duration) || 0),
+      audioTracks: audioTracks,
+      subtitles: subs,
+    };
+    cb(entry);
+  });
+}
+
+function teardownActiveCast(sendStopToTv, cb) {
+  cb = typeof cb === "function" ? cb : function () {};
+  streamEngine.killActiveDlnaFf();
+  streamEngine.stopOwnerHls("cast");
+  if (!activeCast) return cb();
+  var prev = activeCast;
+  activeCast = null;
+  if (prev.nextTimer) { clearTimeout(prev.nextTimer); prev.nextTimer = null; }
+  if (prev.client) {
+    if (sendStopToTv) {
+      lastCastStopAt = Date.now();
+      lastStoppedDeviceId = (prev.device && prev.device.id) || "";
+      var done = false;
+      var finish = function () {
+        if (done) return;
+        done = true;
+        try { prev.client.destroy(); } catch (e) {}
+        cb();
+      };
+      var guard = setTimeout(finish, 1100);
+      try {
+        prev.client.stop(function () {
+          clearTimeout(guard);
+          finish();
+        });
+      } catch (e) {
+        clearTimeout(guard);
+        finish();
+      }
       return;
+    } else {
+      try { prev.client.destroy(); } catch (e) {}
     }
   }
-  resolveVod(item.id, '', item.title);
+  cb();
 }
 
-async function resolveVod(contentId, seriesContentId, title) {
-  const st = document.getElementById('status');
-  st.textContent = 'Resolviendo stream para ' + title + '...';
-  // La ruta normal evita arrancar ffmpeg en cada reproducción. El relay solo
-  // se usa como respaldo para pistas incompatibles o archivos sin reproducción directa.
-  let res = await api('resolve', { contentId, seriesContentId });
-  if (!res || !res.returnValue) {
-    res = await api('resolveSmooth', { contentId, seriesContentId, container: 'mp4', audioPreference: 'es-lat' });
-  }
-  if (!res || !res.returnValue) {
-    st.textContent = 'Error: ' + ((res && res.errorText) || 'No se pudo resolver');
-    return;
-  }
-  let playTarget = res.proxyPath || res.url;
-  if (playTarget && playTarget.includes(':8787/') && !playTarget.includes('aac=1')) {
-    playTarget += (playTarget.includes('?') ? '&' : '?') + 'aac=1';
-  }
-  st.textContent = 'Reproduciendo: ' + (res.name || title) + ' [' + (res.quality || '') + ' / ' + (res.audio || 'AAC') + ']';
-  playUrl(playTarget, title, !!res.isHls);
+function getNextSeasonObj(cast) {
+  if (!cast || !Array.isArray(cast.seasons) || cast.seasons.length < 2) return null;
+  var curIdx = cast.seasons.findIndex(function (s) { return s && s.id === cast.seriesId; });
+  if (curIdx >= 0 && curIdx < cast.seasons.length - 1) return cast.seasons[curIdx + 1];
+  return null;
 }
 
-async function resolveLiveChannel(channelCode, name) {
-  const st = document.getElementById('status');
-  st.textContent = 'Conectando señal en vivo: ' + name + '...';
-  const res = await api('resolveLive', { channelCode, name });
-  if (!res || !res.returnValue) {
-    st.textContent = 'Error en ' + name + ': ' + ((res && res.errorText) || 'Señal no disponible en este momento');
-    return;
-  }
-  st.textContent = 'En Vivo: ' + name;
-  playUrl(res.proxyPath || res.url, 'EN VIVO: ' + name, true);
+function hasNextCastEpisode(cast) {
+  if (!cast || !cast.seriesId) return false;
+  var eps = cast.episodes || [];
+  if (cast.epIndex >= 0 && cast.epIndex < eps.length - 1) return true;
+  if (cast.epIndex >= 0 && cast.epIndex === eps.length - 1 && getNextSeasonObj(cast)) return true;
+  return false;
 }
 
-function renderCatalog(items) {
-  const grid = document.getElementById('grid');
-  grid.innerHTML = '';
-  (items || []).forEach(item => {
-    const c = document.createElement('div');
-    c.className = 'card';
-    c.tabIndex = 0;
-    c.onclick = () => openItem(item);
-    c.onkeydown = (e) => { if (e.key === 'Enter') openItem(item); };
-    c.innerHTML = '<img loading="lazy" src="' + (item.poster || '') + '" alt="">' +
-      '<div class="card-body"><div class="card-title">' + (item.title || '') + '</div>' +
-      '<div class="card-meta">' + (item.year || '') + ' · ★ ' + (item.score || '') + ' · ' + (item.kind || '') + '</div></div>';
-    grid.appendChild(c);
+function hasPrevCastEpisode(cast) {
+  return !!(cast && cast.seriesId && Array.isArray(cast.episodes) && cast.epIndex > 0);
+}
+
+function getNextEpisodePreview(cast) {
+  if (!cast || !cast.seriesId) return "";
+  var eps = cast.episodes || [];
+  if (cast.epIndex >= 0 && cast.epIndex < eps.length - 1) {
+    var nxt = eps[cast.epIndex + 1];
+    var num = nxt.number || (cast.epIndex + 2);
+    var nm = String(nxt.title || ("Episodio " + num)).replace(/^.*_[0-9]+$/, "Episodio " + num);
+    return "Ep " + num + (nm && nm !== "Episodio " + num ? " · " + nm : "");
+  }
+  var nextSeason = getNextSeasonObj(cast);
+  if (nextSeason) return "Temporada " + (nextSeason.number || "siguiente") + " · Ep 1";
+  return "";
+}
+
+function hydrateCastEpisodeQueue(cast) {
+  if (!cast || !cast.seriesId) return;
+  var sid = cast.seriesId;
+  var cid = cast.contentId;
+  callVod("detail", { contentId: sid }, function (err, det) {
+    if (err || !det || !activeCast || activeCast.seriesId !== sid) return;
+    var eps = Array.isArray(det.episodes) ? det.episodes : [];
+    var rawSeasons = Array.isArray(det.seasons) ? det.seasons : [];
+    var seen = {};
+    var seasons = rawSeasons.filter(function (s) {
+      if (!s || !s.id || seen[s.id]) return false;
+      seen[s.id] = true;
+      return true;
+    });
+    if (eps.length && (!activeCast.episodes || !activeCast.episodes.length)) {
+      activeCast.episodes = eps.map(function (e, i) {
+        return { id: e.id, number: e.number || (i + 1), title: e.title || ("Episodio " + (e.number || (i + 1))), duration: e.duration || "" };
+      });
+    }
+    if (seasons.length) activeCast.seasons = seasons;
+    var foundIdx = (activeCast.episodes || []).findIndex(function (e) { return e.id === cid; });
+    if (foundIdx >= 0) activeCast.epIndex = foundIdx;
   });
 }
 
-async function loadHome(root, btn) {
-  setActive(btn);
-  document.getElementById('status').textContent = 'Cargando ' + root + '...';
-  const r = await api('home', { root, pageNum: 1 });
-  document.getElementById('status').textContent = 'Mostrando ' + ((r.items && r.items.length) || 0) + ' títulos';
-  renderCatalog(r.items || []);
+function getCastStatusSnapshot() {
+  if (!activeCast) return { active: false };
+  var realPos = Math.max(0, Math.floor((activeCast.seekOffset || 0) + (activeCast.currentTime || 0)));
+  return {
+    active: true,
+    device: activeCast.device,
+    contentId: activeCast.contentId,
+    seriesId: activeCast.seriesId,
+    title: activeCast.title,
+    subtitle: activeCast.subtitle,
+    poster: activeCast.poster,
+    playerState: activeCast.playerState || "BUFFERING",
+    currentTime: realPos,
+    duration: activeCast.duration || 0,
+    volume: activeCast.volume,
+    audioIndex: activeCast.audioIndex,
+    audioTracks: activeCast.audioTracks || [],
+    subtitles: activeCast.subtitles || [],
+    subIndex: activeCast.subIndex,
+    maxHeight: activeCast.maxHeight || 0,
+    modeLabel: activeCast.modeLabel || "",
+    error: activeCast.error || "",
+    isSeries: !!activeCast.seriesId,
+    epIndex: activeCast.epIndex,
+    totalEpisodes: (activeCast.episodes || []).length,
+    hasNextEpisode: hasNextCastEpisode(activeCast),
+    hasPrevEpisode: hasPrevCastEpisode(activeCast),
+    nextEpisodeTitle: getNextEpisodePreview(activeCast),
+    autoNextEnabled: !!activeCast.autoNextEnabled,
+    upNextStatus: activeCast.upNextStatus || "",
+  };
 }
 
-async function doSearch() {
-  const val = document.getElementById('q').value.trim();
-  if (!val) return;
-  document.getElementById('status').textContent = 'Buscando "' + val + '"...';
-  const r = await api('search', { value: val, pageNum: 1 });
-  document.getElementById('status').textContent = 'Resultados para "' + val + '": ' + ((r.items && r.items.length) || 0);
-  renderCatalog(r.items || []);
-}
+function launchCastMediaOnCurrentSession(startSec, audioIdx, subIdx, cb) {
+  var cast = activeCast;
+  if (!cast || !cast.streamEntry) return cb(new Error("Sin sesión de Cast activa"));
+  streamEngine.stopOwnerHls("cast");
+  if (cast.nextTimer) { clearTimeout(cast.nextTimer); cast.nextTimer = null; }
 
-async function loadLiveSports(btn) {
-  setActive(btn);
-  const grid = document.getElementById('grid');
-  grid.innerHTML = '';
-  const r = await fetch('/api/tvplusChannels').then(x => x.json());
-  const list = (r && r.channels) || [];
-  document.getElementById('status').textContent = 'Canales Deportivos TvPlus (' + list.length + ')';
-  list.forEach(ch => {
-    const c = document.createElement('div');
-    c.className = 'card live';
-    c.tabIndex = 0;
-    c.onclick = () => resolveLiveChannel('tvplus:' + ch.code, ch.name);
-    c.innerHTML = '<div class="card-body"><div class="card-title">⚽ ' + ch.name + '</div><div class="card-meta">Código: tvplus:' + ch.code + '</div></div>';
-    grid.appendChild(c);
+  var offset = Math.max(0, Math.floor(Number(startSec) || 0));
+  var aIdx = Math.max(0, parseInt(audioIdx, 10) || 0);
+  var sIdx = subIdx !== undefined && subIdx !== null ? parseInt(subIdx, 10) : cast.subIndex;
+  var sessionNonce = crypto.randomBytes(6).toString("hex");
+
+  cast.sessionNonce = sessionNonce;
+  cast.loadingMedia = true;
+  cast.ffEndedCleanly = false;
+  cast.hlsId = "";
+  cast.seekOffset = offset;
+  cast.currentTime = 0;
+  cast.audioIndex = aIdx;
+  cast.subIndex = isNaN(sIdx) ? -1 : sIdx;
+  cast.playerState = "BUFFERING";
+  cast.error = "";
+
+  var isStillValid = function () {
+    return activeCast === cast && cast.sessionNonce === sessionNonce;
+  };
+
+  var baseLan = "http://" + LAN_IP + ":" + WEB_PORT;
+  var selSub = cast.subIndex >= 0 && cast.subtitles && cast.subtitles[cast.subIndex]
+    ? cast.subtitles[cast.subIndex]
+    : null;
+  var srtUrl = selSub ? (baseLan + selSub.url.replace(/^\/sub\?/, "/sub-srt?") + "&offset=" + offset) : "";
+
+  // 1) Samsung Smart TV / DLNA -> MPEG-TS con metadatos DIDL-Lite completos (duración + poster + SRT)
+  if (cast.device && cast.device.type === "dlna") {
+    streamEngine.killActiveDlnaFf();
+    var dlnaToken = crypto.randomBytes(8).toString("hex");
+    dlnaStreams[dlnaToken] = Object.assign({}, cast.streamEntry, {
+      at: Date.now(),
+      sessionNonce: sessionNonce,
+      start: offset,
+      audio: aIdx,
+      maxHeight: cast.maxHeight || 0,
+      subtitleUrl: srtUrl,
+    });
+    cast.modeLabel = streamEngine.canDirectCopy(cast.streamEntry, cast.maxHeight)
+      ? "Direct Copy"
+      : (streamEngine.HAS_VAAPI ? "VA-API H.264" : "CPU H.264");
+    var dlnaUrl = baseLan + "/dlna-stream/" + dlnaToken + ".ts";
+    return cast.client.play({
+      url: dlnaUrl,
+      contentType: "video/mpeg",
+      title: cast.title + (cast.subtitle ? " · " + cast.subtitle : ""),
+      subtitle: cast.subtitle,
+      poster: cast.poster,
+      duration: Math.max(0, (cast.duration || 0) - offset),
+      subtitleUrl: srtUrl,
+    }, function (playErr) {
+      if (!isStillValid()) return cb(new Error("Sesión cancelada"));
+      cast.loadingMedia = false;
+      if (playErr) {
+        cast.error = playErr.message;
+        return cb(playErr);
+      }
+      cast.playerState = "PLAYING";
+      cb(null, getCastStatusSnapshot());
+    });
+  }
+
+  // 2) Google TV / Chromecast y Roku -> HLS unificado con Content-Length exacto y Range
+  streamEngine.startHlsSession(cast.streamEntry, {
+    ownerKey: "cast",
+    start: offset,
+    audio: aIdx,
+    maxHeight: cast.maxHeight || 0,
+    onEndedCleanly: function () {
+      if (isStillValid()) {
+        cast.ffEndedCleanly = true;
+      }
+    },
+  }, function (hlsErr, sess) {
+    if (!isStillValid()) {
+      if (sess && sess.hlsId) streamEngine.stopHlsSession(sess.hlsId);
+      return cb(new Error("Sesión cancelada"));
+    }
+    if (hlsErr) {
+      cast.loadingMedia = false;
+      cast.error = hlsErr.message;
+      return cb(hlsErr);
+    }
+    cast.hlsId = sess.hlsId;
+    cast.modeLabel = sess.modeLabel;
+
+    var hlsUrl = baseLan + "/hls/" + sess.hlsId + "/index.m3u8";
+    var absSubs = (cast.subtitles || []).map(function (s) {
+      return { lang: s.lang, label: s.label, url: baseLan + s.url + "&offset=" + offset };
+    });
+
+    cast.client.play({
+      url: hlsUrl,
+      contentType: "application/vnd.apple.mpegurl",
+      title: cast.title,
+      subtitle: cast.subtitle,
+      poster: cast.poster,
+      subtitles: absSubs,
+      subtitleUrl: srtUrl,
+      activeSubTrackId: cast.subIndex >= 0 ? cast.subIndex + 1 : 0,
+    }, function (playErr) {
+      if (!isStillValid()) {
+        streamEngine.stopHlsSession(sess.hlsId);
+        return cb(new Error("Sesión cancelada"));
+      }
+      cast.loadingMedia = false;
+      if (playErr) {
+        cast.error = playErr.message;
+        return cb(playErr);
+      }
+      cast.playerState = "PLAYING";
+      cb(null, getCastStatusSnapshot());
+    });
   });
 }
 
-async function loadLiveMagis(btn) {
-  setActive(btn);
-  document.getElementById('status').textContent = 'Cargando canales en vivo de Magis...';
-  const r = await api('liveChannels', { pageNum: 1, pageSize: 120 });
-  const grid = document.getElementById('grid');
-  grid.innerHTML = '';
-  const list = (r && r.channels) || [];
-  document.getElementById('status').textContent = 'Canales en Vivo Magis (' + list.length + ')';
-  list.forEach(ch => {
-    const c = document.createElement('div');
-    c.className = 'card live';
-    c.tabIndex = 0;
-    c.onclick = () => resolveLiveChannel(ch.channelCode, ch.name);
-    c.innerHTML = (ch.logo ? '<img loading="lazy" src="' + ch.logo + '">' : '') +
-      '<div class="card-body"><div class="card-title">📺 ' + ch.name + '</div><div class="card-meta">Canal #' + ch.index + ' (' + ch.channelCode + ')</div></div>';
-    grid.appendChild(c);
+function advanceCastEpisode(delta, isAuto, cb) {
+  cb = cb || function () {};
+  if (!activeCast || !activeCast.seriesId) return cb(new Error("No hay serie activa en TV"));
+  if (activeCast.advancingNext) return cb(null, getCastStatusSnapshot());
+
+  var cast = activeCast;
+  var eps = cast.episodes || [];
+  var targetIdx = cast.epIndex + delta;
+
+  function launchResolvedEp(targetSeriesId, targetEpisodes, epIdx, showTitleOverride) {
+    var ep = targetEpisodes[epIdx];
+    if (!ep || !ep.id) {
+      cast.advancingNext = false;
+      cast.upNextStatus = "";
+      return cb(new Error("No hay más episodios disponibles"));
+    }
+    var epNum = ep.number || (epIdx + 1);
+    var cleanName = String(ep.title || ("Episodio " + epNum)).replace(/^.*_[0-9]+$/, "Episodio " + epNum);
+    var epSubLabel = "Episodio " + epNum + (cleanName !== "Episodio " + epNum ? " · " + cleanName : "");
+
+    var prevAudioCode = cast.audioTracks && cast.audioTracks[cast.audioIndex] ? cast.audioTracks[cast.audioIndex].code : "";
+    var prevSubLang = cast.subIndex >= 0 && cast.subtitles && cast.subtitles[cast.subIndex] ? cast.subtitles[cast.subIndex].lang : "";
+
+    console.log("[cast-autonext] " + (isAuto ? "Auto-avanzando" : "Cambiando") + " a " + cast.title + " - " + epSubLabel);
+    cast.upNextStatus = "Cargando " + epSubLabel + "...";
+    cast.playerState = "BUFFERING";
+
+    callVodRaw("resolve", { contentId: ep.id, seriesContentId: targetSeriesId }, function (rErr, data) {
+      if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
+      if (rErr || !data || !data.returnValue || !data.proxyPath) {
+        cast.advancingNext = false;
+        cast.upNextStatus = "";
+        cast.error = (rErr && rErr.message) || "Error cargando siguiente episodio";
+        return cb(new Error(cast.error));
+      }
+
+      buildResolvedStreamEntry(data, function (entry) {
+        if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
+        var nextAudioIdx = streamEngine.pickPreferredAudio(entry.audioTracks, prevAudioCode);
+        var nextSubIdx = prevSubLang ? streamEngine.pickMatchingSubtitle(entry.subtitles, prevSubLang) : -1;
+
+        cast.seriesId = targetSeriesId;
+        cast.episodes = targetEpisodes;
+        cast.epIndex = epIdx;
+        cast.contentId = ep.id;
+        if (showTitleOverride) cast.title = showTitleOverride;
+        cast.subtitle = epSubLabel;
+        cast.duration = entry.duration || parseDurationSec(ep.duration) || 0;
+        cast.streamEntry = entry;
+        cast.audioTracks = entry.audioTracks;
+        cast.subtitles = entry.subtitles;
+        cast.ffEndedCleanly = false;
+        cast.upNextStatus = "";
+
+        updateServerProgress(targetSeriesId, {
+          item: { id: targetSeriesId, title: cast.title, poster: cast.poster || "", kind: "serie", type: "teleplay" },
+          position: 1,
+          duration: cast.duration || 0,
+          epId: ep.id,
+          epLabel: "Ep " + epNum,
+        });
+
+        launchCastMediaOnCurrentSession(0, nextAudioIdx, nextSubIdx, function (lErr, snap) {
+          cast.advancingNext = false;
+          if (lErr) return cb(lErr);
+          cb(null, snap);
+        });
+      });
+    });
+  }
+
+  cast.advancingNext = true;
+  if (targetIdx >= 0 && targetIdx < eps.length) {
+    return launchResolvedEp(cast.seriesId, eps, targetIdx);
+  }
+
+  if (delta > 0 && targetIdx >= eps.length) {
+    var nextSeason = getNextSeasonObj(cast);
+    if (nextSeason && nextSeason.id) {
+      cast.upNextStatus = "Cargando siguiente temporada...";
+      return callVod("detail", { contentId: nextSeason.id }, function (sErr, sDet) {
+        if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
+        var sEps = !sErr && sDet && Array.isArray(sDet.episodes) ? sDet.episodes : [];
+        if (!sEps.length) {
+          cast.advancingNext = false;
+          cast.upNextStatus = "";
+          return cb(new Error("No hay episodios en la siguiente temporada"));
+        }
+        var mapped = sEps.map(function (e, i) {
+          return { id: e.id, number: e.number || (i + 1), title: e.title || ("Episodio " + (e.number || (i + 1))), duration: e.duration || "" };
+        });
+        launchResolvedEp(nextSeason.id, mapped, 0, (sDet.item && sDet.item.title) || cast.title);
+      });
+    }
+  }
+
+  cast.advancingNext = false;
+  cb(new Error("No hay otro episodio disponible"));
+}
+
+// ============================================================================
+// MANTENIMIENTO PERIÓDICO (Cachés + sesiones inactivas + auto-discovery TVs)
+// ============================================================================
+function pruneAll() {
+  var now = Date.now();
+  Object.keys(webStreamCache).forEach(function (k) {
+    if (now - webStreamCache[k].at > WEB_STREAM_TTL) delete webStreamCache[k];
   });
+  Object.keys(dlnaStreams).forEach(function (k) {
+    if (now - dlnaStreams[k].at > DLNA_STREAM_TTL) delete dlnaStreams[k];
+  });
+  Object.keys(apiCache).forEach(function (k) {
+    var cmd = k.split(":")[0];
+    if (now - apiCache[k].at > (API_CACHE_TTLS[cmd] || 300000)) delete apiCache[k];
+  });
+  var apiKeys = Object.keys(apiCache);
+  if (apiKeys.length > MAX_API_CACHE) {
+    apiKeys
+      .sort(function (a, b) { return apiCache[a].at - apiCache[b].at; })
+      .slice(0, apiKeys.length - MAX_API_CACHE)
+      .forEach(function (k) { delete apiCache[k]; });
+  }
+  streamEngine.pruneIdleSessions();
+  catalogEngine.pruneCaches();
 }
 
-loadHome('movies');
-</script>
-</body>
-</html>`;
-*/
+var pruneInterval = setInterval(pruneAll, 3 * 60 * 1000);
+if (pruneInterval.unref) pruneInterval.unref();
 
-var vodResolveCache = {};
-var VOD_RESOLVE_TTL = 10 * 60 * 1000;
-
-function isSessionOrGeoError(errText) {
-  return /portal100024|portal200001|aaa100027|aaa100028|aaa100080|aaa100082|aaa100083|tard[oó] demasiado|bloqueo regional/i.test(String(errText || ""));
-}
-
-// 8. Servidor principal (Solo VOD: Películas y Series para Jellyfin / Kodi)
+// ============================================================================
+// SERVIDOR HTTP PRINCIPAL (:8920)
+// ============================================================================
 var webServer = http.createServer(function (req, res) {
   var u = urlmod.parse(req.url, true);
   var pathname = u.pathname || "/";
-  var hostHeader = req.headers.host || (LAN_IP + ":" + WEB_PORT);
-  var baseOrigin = "http://" + hostHeader;
 
-  if (pathname === "/" || pathname === "/index.html") {
-    res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-    return res.end(JSON.stringify({
-      service: "jellytv-vod",
-      mode: "movies-and-series-only",
-      endpoints: {
-        health: baseOrigin + "/health",
-        vodM3u: baseOrigin + "/vod.m3u",
-        seriesM3u: baseOrigin + "/series.m3u",
-        vodStream: baseOrigin + "/vod/<contentId>/stream.mp4",
-      },
-      liveTvProject: "http://" + LAN_IP + ":8930",
-    }));
+  if (req.method === "OPTIONS") {
+    res.writeHead(200, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "*",
+    });
+    return res.end();
   }
 
+  // Archivos estáticos de la Web App (./public)
+  if ((req.method === "GET" || req.method === "HEAD") && serveStaticFile(pathname, req, res)) {
+    return;
+  }
+
+  // Health & diagnósticos
   if (pathname === "/health") {
-    return callApi("ping", {}, function (err, data) {
-      res.writeHead(err ? 502 : 200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*",
-      });
-      res.end(JSON.stringify(err ? { ok: false, error: err.message } : {
-        ok: true,
-        version: data.version,
-        uptime: data.uptime,
-        session: data.session,
-        seeds: data.seeds,
-        upstreamProxy: data.upstreamProxy,
-      }));
+    var sess = magis.session || {};
+    return sendJson(res, 200, {
+      ok: true,
+      version: pkg.version,
+      uptime: Math.floor((Date.now() - STARTED_AT) / 1000),
+      vaapi: streamEngine.HAS_VAAPI,
+      ffprobe: streamEngine.HAS_FFPROBE,
+      lanIp: LAN_IP,
+      activeCast: activeCast ? { device: activeCast.device.name, type: activeCast.device.type, title: activeCast.title, state: activeCast.playerState } : null,
+      streams: streamEngine.getStats(),
+      discoveredTvs: castEngine.getCachedDevices().devices.length,
+      caches: {
+        api: Object.keys(apiCache).length,
+        webTokens: Object.keys(webStreamCache).length,
+        dlnaTokens: Object.keys(dlnaStreams).length,
+        catalogs: catalogEngine.getStats(),
+      },
+      session: { ready: !!sess.ready, usingSeed: !!sess.usesSeed, lastError: sess.lastError || "" },
+      seeds: magis.seedStatus ? magis.seedStatus() : null,
+    }, req);
+  }
+
+  // Estado sincronizado de usuario en LAN
+  if (pathname === "/api/user-state" && req.method === "GET") {
+    Object.keys(userState.progress || {}).forEach(function (k) {
+      if (userState.progress[k] && userState.progress[k].item) healItemImages(userState.progress[k].item);
+    });
+    (userState.myList || []).forEach(healItemImages);
+    return sendJson(res, 200, { ok: true, progress: userState.progress, myList: userState.myList, liveImageHost: primaryImageHost }, req);
+  }
+  if (pathname === "/api/user-state" && req.method === "POST") {
+    return readJsonBody(req, function (err, body) {
+      if (err) return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      if (body.progressKey && body.progressEntry && typeof body.progressEntry === "object") {
+        updateServerProgress(String(body.progressKey), body.progressEntry);
+      }
+      if (Array.isArray(body.myList)) {
+        userState.myList = body.myList.slice(0, 200);
+        scheduleUserStateSave();
+      }
+      return sendJson(res, 200, { ok: true });
     });
   }
 
-  // Proxy de comandos de API con reescritura a IP LAN y soporte AAC
-  if (pathname.indexOf("/api/") === 0) {
+  // Proxy ligero de respaldo para portadas (evita ERR_QUIC_PROTOCOL_ERROR o hosts viejos en navegador)
+  if (pathname === "/api/img" && (req.method === "GET" || req.method === "HEAD")) {
+    var rawImg = String((u.query && u.query.u) || "").trim();
+    var healedImg = healImageUrl(rawImg);
+    var isAllowedImg = /^https:\/\/[^\/]+\/public\/images\/[A-Za-z0-9._-]+$/i.test(healedImg) ||
+      /^https:\/\/images\.metahub\.space\/(?:poster|background)\/(?:small|medium|large)\/tt\d+\/img$/i.test(healedImg);
+    if (!isAllowedImg) {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      return res.end("Invalid image URL");
+    }
+    var fetchImg = function (targetUrl, redirects) {
+      if (redirects > 3) {
+        if (!res.headersSent) res.writeHead(502);
+        return res.end();
+      }
+      var iReq = https.get(targetUrl, {
+        timeout: 8000,
+        rejectUnauthorized: false,
+        headers: { "User-Agent": "Mozilla/5.0", Accept: "image/*" },
+      }, function (iRes) {
+        if (iRes.statusCode >= 300 && iRes.statusCode < 400 && iRes.headers.location) {
+          iRes.resume();
+          return fetchImg(urlmod.resolve(targetUrl, iRes.headers.location), redirects + 1);
+        }
+        if (iRes.statusCode !== 200) {
+          iRes.resume();
+          if (!res.headersSent) res.writeHead(502);
+          return res.end();
+        }
+        var hdrs = {
+          "Content-Type": iRes.headers["content-type"] || "image/jpeg",
+          "Cache-Control": "public, max-age=604800",
+          "Access-Control-Allow-Origin": "*",
+        };
+        if (iRes.headers["content-length"]) hdrs["Content-Length"] = iRes.headers["content-length"];
+        res.writeHead(200, hdrs);
+        if (req.method === "HEAD") { iRes.resume(); return res.end(); }
+        iRes.pipe(res);
+      });
+      iReq.on("timeout", function () { try { iReq.destroy(); } catch (e) {} if (!res.headersSent) res.writeHead(504); res.end(); });
+      iReq.on("error", function () { if (!res.headersSent) res.writeHead(502); res.end(); });
+    };
+    return fetchImg(healedImg, 0);
+  }
+
+  // Catálogos estilo Stremio (cacheados por página + persistencia de coincidencias)
+  if (pathname === "/api/catalogs" && req.method === "GET") {
+    return sendJson(res, 200, { ok: true, catalogs: catalogEngine.getCatalogsList() }, req);
+  }
+  if (pathname === "/api/catalog" && req.method === "GET") {
+    var catOpts = {
+      id: String((u.query && u.query.id) || "popular"),
+      type: String((u.query && u.query.type) || "movie"),
+      page: parseInt((u.query && u.query.page) || "1", 10) || 1,
+      limit: parseInt((u.query && u.query.limit) || "24", 10) || 24,
+      sort: String((u.query && u.query.sort) || "available_first"),
+      refresh: u.query && u.query.refresh === "1",
+    };
+    return catalogEngine.getCatalogPage(catOpts, callVod, function (err, payload) {
+      if (err) return sendJson(res, 502, { ok: false, error: err.message });
+      sendJson(res, 200, payload, req);
+    });
+  }
+
+  // Resolver VOD para reproductor Web (con ffprobe real + soporte HLS + fallback fMP4)
+  if (pathname === "/api/web-resolve") {
+    var contentId = (u.query && u.query.contentId) || "";
+    var seriesId = (u.query && u.query.seriesId) || "";
+    var trackIndex = u.query && u.query.track !== undefined && u.query.track !== "" ? parseInt(u.query.track, 10) : undefined;
+    if (!contentId) return sendJson(res, 400, { returnValue: false, errorText: "contentId requerido" });
+
+    var resolvePayload = { contentId: contentId, seriesContentId: seriesId };
+    if (trackIndex !== undefined && !isNaN(trackIndex)) resolvePayload.trackIndex = trackIndex;
+
+    return callVodRaw("resolve", resolvePayload, function (err, data) {
+      if (err || !data || !data.returnValue || !data.proxyPath) {
+        return sendJson(res, 502, {
+          returnValue: false,
+          errorText: (err && err.message) || "No se pudo resolver el stream",
+        });
+      }
+      buildResolvedStreamEntry(data, function (entry) {
+        var token = crypto.randomBytes(10).toString("hex");
+        webStreamCache[token] = entry;
+        var defaultAudio = streamEngine.pickPreferredAudio(entry.audioTracks);
+        var resPresets = [{ label: "Auto / Original", value: 0 }];
+        if (!entry.height || entry.height > 1080) resPresets.push({ label: "1080p HD", value: 1080 });
+        if (!entry.height || entry.height > 720) resPresets.push({ label: "720p Fluido", value: 720 });
+        resPresets.push({ label: "480p Ahorro", value: 480 });
+
+        sendJson(res, 200, {
+          returnValue: true,
+          token: token,
+          playUrl: "/stream/" + token + ".mp4",
+          hlsStartUrl: "/api/web-hls-start?token=" + token,
+          name: data.name || "",
+          codec: entry.codec,
+          width: entry.width,
+          height: entry.height,
+          quality: data.quality || (entry.height ? entry.height + "p" : "HD"),
+          isHevc: entry.isHevc,
+          is10Bit: entry.is10Bit,
+          vaapi: streamEngine.HAS_VAAPI,
+          duration: entry.duration,
+          audioTracks: entry.audioTracks,
+          defaultAudio: defaultAudio,
+          availableTracks: data.availableTracks || [],
+          selectedTrackIndex: Number(data.trackIndex) || 0,
+          resolutionPresets: resPresets,
+          subtitles: entry.subtitles,
+        }, req);
+      });
+    });
+  }
+
+  // Iniciar sesión HLS para el reproductor web (arranque rápido + seek en buffer + cero cortes)
+  if (pathname === "/api/web-hls-start" && req.method === "GET") {
+    var tok = String((u.query && u.query.token) || "");
+    var wEntry = webStreamCache[tok];
+    if (!wEntry) return sendJson(res, 404, { ok: false, error: "Stream expirado, volvé a abrir el título." });
+    var startSec = Math.max(0, Math.floor(Number(u.query && u.query.start) || 0));
+    var audioIdx = Math.max(0, parseInt((u.query && u.query.audio) || "0", 10) || 0);
+    var maxHeight = Math.max(0, parseInt((u.query && u.query.maxHeight) || "0", 10) || 0);
+    var sid = String((u.query && u.query.sid) || "default");
+
+    streamEngine.killWebMp4(sid);
+    return streamEngine.startHlsSession(wEntry, {
+      ownerKey: "web:" + sid,
+      start: startSec,
+      audio: audioIdx,
+      maxHeight: maxHeight,
+    }, function (err, sess) {
+      if (err) return sendJson(res, 502, { ok: false, error: err.message });
+      sendJson(res, 200, {
+        ok: true,
+        hlsId: sess.hlsId,
+        hlsUrl: "/hls/" + sess.hlsId + "/index.m3u8",
+        modeLabel: sess.modeLabel,
+        startOffset: startSec,
+      });
+    });
+  }
+
+  // Detener streams web activos del cliente
+  if (pathname === "/api/stream-stop") {
+    var stopSid = String((u.query && u.query.sid) || "default");
+    streamEngine.stopOwnerHls("web:" + stopSid);
+    streamEngine.killWebMp4(stopSid);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // Servir HLS unificado (Web hls.js + Google TV + Roku) con Content-Length, Range y HEAD
+  var hlsMatch = /^\/(?:hls|hls-cast)\/([0-9a-f]+)\/([A-Za-z0-9_-]+\.(?:m3u8|ts))$/.exec(pathname);
+  if (hlsMatch) {
+    return streamEngine.serveHlsFile(hlsMatch[1], hlsMatch[2], req, res);
+  }
+
+  // Fallback Web fMP4 progresivo
+  var streamMatch = /^\/stream\/([0-9a-f]+)\.mp4$/.exec(pathname);
+  if (streamMatch) {
+    var mp4Entry = webStreamCache[streamMatch[1]];
+    if (!mp4Entry) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end("Stream expirado");
+    }
+    var fStart = Math.max(0, Math.floor(Number(u.query && u.query.start) || 0));
+    var fAudio = Math.max(0, parseInt((u.query && u.query.audio) || "0", 10) || 0);
+    var fMaxH = Math.max(0, parseInt((u.query && u.query.maxHeight) || "0", 10) || 0);
+    var fSid = String((u.query && u.query.sid) || "default");
+    streamEngine.stopOwnerHls("web:" + fSid);
+    return streamEngine.streamWebMp4(mp4Entry, { start: fStart, audio: fAudio, maxHeight: fMaxH, sid: fSid }, req, res);
+  }
+
+  // Subtítulos WebVTT (/sub) o SRT desplazado (/sub-srt) con Content-Length exacto y HEAD
+  if (pathname === "/sub" || pathname === "/sub-srt") {
+    var wantSrt = pathname === "/sub-srt";
+    var rawSubUrl = String((u.query && u.query.url) || "");
+    var offsetSec = Math.max(0, Number(u.query && u.query.offset) || 0);
+    var parsedSub;
+    try { parsedSub = urlmod.parse(rawSubUrl); } catch (e) { parsedSub = null; }
+    if (!parsedSub || !/^https?:$/.test(parsedSub.protocol || "") ||
+        !/^(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(parsedSub.hostname || "")) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+      return res.end("URL de subtítulo inválida");
+    }
+    var subMod = parsedSub.protocol === "https:" ? https : http;
+    var subReq = subMod.get(rawSubUrl, { timeout: 12000 }, function (subRes) {
+      if (subRes.statusCode !== 200) {
+        subRes.resume();
+        res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+        return res.end("Error cargando subtítulo (" + subRes.statusCode + ")");
+      }
+      var chunks = [];
+      subRes.on("data", function (c) { chunks.push(c); });
+      subRes.on("end", function () {
+        var rawTxt = Buffer.concat(chunks).toString("utf8");
+        var outTxt = wantSrt ? streamEngine.convertToShiftedSrt(rawTxt, offsetSec) : streamEngine.convertToWebVtt(rawTxt, offsetSec);
+        var buf = Buffer.from(outTxt, "utf8");
+        res.writeHead(200, {
+          "Content-Type": wantSrt ? "application/x-subrip; charset=utf-8" : "text/vtt; charset=utf-8",
+          "Content-Length": buf.length,
+          "Cache-Control": "no-cache",
+          "Access-Control-Allow-Origin": "*",
+        });
+        res.end(req.method === "HEAD" ? undefined : buf);
+      });
+    });
+    subReq.on("error", function () {
+      if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Error descargando subtítulo");
+    });
+    return;
+  }
+
+  // Stream MPEG-TS directo para Samsung Smart TV / DLNA
+  var dlnaMatch = /^\/dlna-stream\/([0-9a-f]+)\.ts$/.exec(pathname);
+  if (dlnaMatch) {
+    var dEntry = dlnaStreams[dlnaMatch[1]];
+    if (!dEntry) {
+      res.writeHead(404, { "Access-Control-Allow-Origin": "*" });
+      return res.end("DLNA stream expired");
+    }
+    return streamEngine.streamDlnaTs(dEntry, req, res, {
+      onMode: function (modeLabel) {
+        if (activeCast && activeCast.sessionNonce === dEntry.sessionNonce) activeCast.modeLabel = modeLabel;
+      },
+      onEndedCleanly: function () {
+        if (activeCast && activeCast.sessionNonce === dEntry.sessionNonce) activeCast.ffEndedCleanly = true;
+      },
+    });
+  }
+
+  // =========================================================================
+  // CAST A TV (100% DESCUBRIMIENTO AUTOMÁTICO: Google TV + Samsung + Roku)
+  // =========================================================================
+  if (pathname === "/api/cast/devices" && req.method === "GET") {
+    var forceRefresh = u.query && u.query.refresh === "1";
+    var cached = castEngine.getCachedDevices();
+    if (!forceRefresh && cached.at > 0 && Date.now() - cached.at < 35000) {
+      return sendJson(res, 200, { ok: true, devices: cached.devices, cached: true, active: getCastStatusSnapshot() }, req);
+    }
+    return castEngine.discoverDevices(LAN_IP, function (err, devices) {
+      if (err) return sendJson(res, 500, { ok: false, error: err.message });
+      sendJson(res, 200, { ok: true, devices: devices, cached: false, active: getCastStatusSnapshot() }, req);
+    });
+  }
+
+  // Helper 1-clic para abrir Media Assistant en Roku OS 11.5+
+  if (pathname === "/api/cast/roku-install" && req.method === "POST") {
+    return readJsonBody(req, function (err, body) {
+      if (err || !body) return sendJson(res, 400, { ok: false, error: "JSON inválido" });
+      var host = String(body.host || "").trim();
+      var port = parseInt(body.port, 10) || 8060;
+      castEngine.installRokuMediaAssistant(host, port, function (iErr) {
+        if (iErr) return sendJson(res, 502, { ok: false, error: iErr.message });
+        sendJson(res, 200, { ok: true, message: "Se abrió Media Assistant en tu Roku para instalarlo." });
+      });
+    });
+  }
+
+  if (pathname === "/api/cast/status" && req.method === "GET") {
+    return sendJson(res, 200, getCastStatusSnapshot());
+  }
+
+  if (pathname === "/api/cast/play" && req.method === "POST") {
+    return readJsonBody(req, function (err, body) {
+      if (err || !body) return sendJson(res, (err && err.statusCode) || 400, { ok: false, error: (err && err.message) || "JSON inválido" });
+      var host = String(body.host || "").trim();
+      var type = castEngine.normalizeType(body.type);
+      if (!type) return sendJson(res, 400, { ok: false, error: "Tipo de TV no soportado. Usá Google TV, Samsung o Roku." });
+      if (!castEngine.isValidHost(host)) return sendJson(res, 400, { ok: false, error: "Host del televisor inválido" });
+      var rawPort = parseInt(body.port, 10);
+      var port = rawPort >= 1 && rawPort <= 65535 ? rawPort : castEngine.DEFAULT_PORTS[type];
+      var contentId = String(body.contentId || "").trim();
+      var seriesId = String(body.seriesId || "").trim();
+      if (!contentId) return sendJson(res, 400, { ok: false, error: "Falta contentId del video" });
+
+      var myOpSeq = ++castOpSeq;
+      var isStale = function () { return myOpSeq !== castOpSeq; };
+
+      var resolvePayload = { contentId: contentId, seriesContentId: seriesId };
+      if (body.track !== undefined && body.track !== "" && !isNaN(parseInt(body.track, 10))) {
+        resolvePayload.trackIndex = parseInt(body.track, 10);
+      }
+
+      function resolveWithRetry(attempt, done) {
+        callVodRaw("resolve", resolvePayload, function (rErr, data) {
+          if (isStale()) return done(null, null, true);
+          if (!rErr && data && data.returnValue && data.proxyPath) {
+            return done(null, data, false);
+          }
+          if (attempt < 1) {
+            console.log("[cast] resolve falló (" + ((rErr && rErr.message) || "sin proxyPath") + "), reintentando...");
+            return setTimeout(function () {
+              if (isStale()) return done(null, null, true);
+              resolveWithRetry(attempt + 1, done);
+            }, 600);
+          }
+          done(rErr || new Error("No se pudo resolver el video para TV"), null, false);
+        });
+      }
+
+      resolveWithRetry(0, function (rErr, data, cancelled) {
+        if (cancelled || isStale()) {
+          return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+        }
+        if (rErr || !data) {
+          return sendJson(res, 502, { ok: false, error: (rErr && rErr.message) || "No se pudo resolver el video para TV" });
+        }
+
+        buildResolvedStreamEntry(data, function (entry) {
+          if (isStale()) {
+            return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+          }
+          var defaultAudio = body.audio !== undefined && body.audio !== ""
+            ? parseInt(body.audio, 10)
+            : streamEngine.pickPreferredAudio(entry.audioTracks);
+
+          var defaultDevName = type === "chromecast" ? "Google TV" : type === "dlna" ? "Samsung TV" : "Roku TV";
+          var deviceInfo = {
+            id: type + ":" + host + ":" + port,
+            name: String(body.deviceName || defaultDevName),
+            host: host,
+            port: port,
+            dmrPath: body.dmrPath || undefined,
+            type: type,
+          };
+
+          var inputEpisodes = Array.isArray(body.episodes) ? body.episodes.map(function (e, idx) {
+            return { id: e.id, number: e.number || (idx + 1), title: e.title || "", duration: e.duration || "" };
+          }) : [];
+          var inputEpIndex = typeof body.epIndex === "number" ? body.epIndex : inputEpisodes.findIndex(function (e) { return e.id === contentId; });
+
+          function buildSessionObj(clientObj, prevVol) {
+            return {
+              device: deviceInfo,
+              client: clientObj,
+              streamEntry: entry,
+              contentId: contentId,
+              seriesId: seriesId,
+              episodes: inputEpisodes,
+              seasons: Array.isArray(body.seasons) ? body.seasons : [],
+              epIndex: inputEpIndex,
+              autoNextEnabled: body.autoNext !== false && !!seriesId,
+              advancingNext: false,
+              loadingMedia: false,
+              nextTimer: null,
+              upNextStatus: "",
+              ffEndedCleanly: false,
+              sessionNonce: "",
+              hlsId: "",
+              maxHeight: parseInt(body.maxHeight, 10) || 0,
+              title: String(body.title || data.name || "JellyTV"),
+              subtitle: String(body.subtitle || ""),
+              poster: String(body.poster || ""),
+              duration: Number(body.duration) || entry.duration || 0,
+              audioTracks: entry.audioTracks,
+              audioIndex: isNaN(defaultAudio) ? 0 : defaultAudio,
+              subtitles: entry.subtitles,
+              subIndex: body.subIndex !== undefined ? parseInt(body.subIndex, 10) : -1,
+              seekOffset: Math.max(0, Math.floor(Number(body.start) || 0)),
+              currentTime: 0,
+              playerState: "BUFFERING",
+              volume: typeof prevVol === "number" && !isNaN(prevVol) ? prevVol : 1,
+              modeLabel: "",
+              error: "",
+            };
+          }
+
+          function createAndLaunchFresh() {
+            if (isStale()) {
+              return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+            }
+            var switchingDifferentTv = !!(activeCast && activeCast.device && activeCast.device.id !== deviceInfo.id);
+            teardownActiveCast(switchingDifferentTv, function () {
+              if (isStale()) {
+                return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+              }
+              // Si recién se detuvo esta misma Google TV hace <650ms, dar margen para que cierre el receptor previo
+              var stopElapsed = Date.now() - lastCastStopAt;
+              var cooldownMs = type === "chromecast" && lastStoppedDeviceId === deviceInfo.id && stopElapsed < 650
+                ? (650 - stopElapsed)
+                : 0;
+
+              setTimeout(function () {
+                if (isStale()) {
+                  return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+                }
+
+                var boundClient = null;
+                var lastProgSavedAt = 0;
+                var onUpdate = function (upd) {
+                  if (!activeCast || activeCast.client !== boundClient) return;
+                  if (typeof upd.volume === "number" && !isNaN(upd.volume)) activeCast.volume = upd.volume;
+                  // Ignorar estados transitorios/errores del stream anterior mientras se carga uno nuevo
+                  if (activeCast.loadingMedia) return;
+
+                  if (upd.playerState) activeCast.playerState = upd.playerState;
+                  if (typeof upd.currentTime === "number" && !isNaN(upd.currentTime)) activeCast.currentTime = upd.currentTime;
+                  if (typeof upd.duration === "number" && upd.duration > 30 && activeCast.duration <= 0) {
+                    activeCast.duration = Math.floor(upd.duration);
+                  }
+                  if (upd.error) activeCast.error = upd.error;
+
+                  var realPos = Math.max(0, Math.floor((activeCast.seekOffset || 0) + (activeCast.currentTime || 0)));
+                  var now = Date.now();
+                  if (realPos > 15 && now - lastProgSavedAt > 15000) {
+                    lastProgSavedAt = now;
+                    var pKey = activeCast.seriesId || activeCast.contentId;
+                    updateServerProgress(pKey, {
+                      item: {
+                        id: pKey,
+                        title: activeCast.title,
+                        poster: activeCast.poster || "",
+                        kind: activeCast.seriesId ? "serie" : "película",
+                        type: activeCast.seriesId ? "teleplay" : "movie",
+                      },
+                      position: realPos,
+                      duration: activeCast.duration || 0,
+                      epId: activeCast.seriesId ? activeCast.contentId : "",
+                      epLabel: activeCast.seriesId && activeCast.epIndex >= 0
+                        ? "Ep " + ((activeCast.episodes && activeCast.episodes[activeCast.epIndex] && activeCast.episodes[activeCast.epIndex].number) || (activeCast.epIndex + 1))
+                        : "",
+                    });
+                  }
+
+                  if (activeCast.seriesId && activeCast.autoNextEnabled && !activeCast.advancingNext && hasNextCastEpisode(activeCast)) {
+                    var finishedChromecast = upd.playerState === "IDLE" && upd.idleReason === "FINISHED";
+                    var nearEnd = activeCast.duration > 60 && realPos >= activeCast.duration - 35;
+                    var finishedDlnaOrRoku = upd.idleReason === "STOPPED" && (activeCast.ffEndedCleanly || nearEnd);
+                    if (finishedChromecast || finishedDlnaOrRoku) {
+                      var snapNonce = activeCast.sessionNonce;
+                      activeCast.upNextStatus = "Pasando al siguiente episodio...";
+                      if (activeCast.nextTimer) clearTimeout(activeCast.nextTimer);
+                      activeCast.nextTimer = setTimeout(function () {
+                        if (activeCast && activeCast.sessionNonce === snapNonce && !activeCast.advancingNext) {
+                          advanceCastEpisode(1, true);
+                        }
+                      }, 1600);
+                    }
+                  }
+                };
+
+                var onClose = function () {
+                  if (activeCast && activeCast.client === boundClient) {
+                    streamEngine.stopOwnerHls("cast");
+                    activeCast = null;
+                  }
+                };
+
+                var client = type === "chromecast"
+                  ? castEngine.createChromecastClient(host, port, onUpdate, onClose)
+                  : type === "dlna"
+                    ? castEngine.createDlnaClient(host, port, onUpdate, onClose, { dmrPath: body.dmrPath })
+                    : castEngine.createRokuClient(host, port, onUpdate, onClose);
+                boundClient = client;
+
+                client.connect(function (cErr) {
+                  if (isStale()) {
+                    try { client.destroy(); } catch (e) {}
+                    return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+                  }
+                  if (cErr) {
+                    try { client.destroy(); } catch (e) {}
+                    return sendJson(res, 502, { ok: false, error: cErr.message });
+                  }
+
+                  var sessionObj = buildSessionObj(client, 1);
+                  activeCast = sessionObj;
+                  if (seriesId) hydrateCastEpisodeQueue(activeCast);
+
+                  launchCastMediaOnCurrentSession(sessionObj.seekOffset, sessionObj.audioIndex, sessionObj.subIndex, function (lErr, snap) {
+                    if (isStale() || activeCast !== sessionObj) {
+                      return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+                    }
+                    if (lErr) {
+                      if (activeCast === sessionObj) teardownActiveCast(false);
+                      return sendJson(res, 502, { ok: false, error: lErr.message });
+                    }
+                    sendJson(res, 200, { ok: true, status: snap });
+                  });
+                });
+              }, cooldownMs);
+            });
+          }
+
+          // Reutilizar conexión TLS viva si cambiamos de título en la MISMA Google TV (evita cerrar/relanzar la app)
+          var canReuseChromecast = type === "chromecast" &&
+            activeCast &&
+            activeCast.device &&
+            activeCast.device.id === deviceInfo.id &&
+            activeCast.client &&
+            typeof activeCast.client.isAlive === "function" &&
+            activeCast.client.isAlive();
+
+          if (canReuseChromecast) {
+            var reusedClient = activeCast.client;
+            var prevVol = activeCast.volume;
+            if (activeCast.nextTimer) { clearTimeout(activeCast.nextTimer); activeCast.nextTimer = null; }
+            var reusedSession = buildSessionObj(reusedClient, prevVol);
+            activeCast = reusedSession;
+            if (seriesId) hydrateCastEpisodeQueue(activeCast);
+
+            return launchCastMediaOnCurrentSession(reusedSession.seekOffset, reusedSession.audioIndex, reusedSession.subIndex, function (lErr, snap) {
+              if (isStale() || activeCast !== reusedSession) {
+                return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
+              }
+              if (lErr) {
+                console.log("[cast] fallo al reutilizar sesión de Google TV, reconectando limpio:", lErr.message);
+                return createAndLaunchFresh();
+              }
+              sendJson(res, 200, { ok: true, status: snap });
+            });
+          }
+
+          createAndLaunchFresh();
+        });
+      });
+    });
+  }
+
+  if (pathname === "/api/cast/control" && req.method === "POST") {
+    return readJsonBody(req, function (err, body) {
+      if (err || !body) return sendJson(res, (err && err.statusCode) || 400, { ok: false, error: (err && err.message) || "JSON inválido" });
+      var action = String(body.action || "");
+
+      if (action === "stop") {
+        castOpSeq++;
+        return teardownActiveCast(true, function () {
+          sendJson(res, 200, { ok: true, status: { active: false } });
+        });
+      }
+      if (!activeCast) return sendJson(res, 200, { ok: true, status: { active: false } });
+      var cast = activeCast;
+
+      if (action === "pause") {
+        return cast.client.pause(function () {
+          if (activeCast === cast) cast.playerState = "PAUSED";
+          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
+        });
+      }
+      if (action === "resume") {
+        return cast.client.resume(function () {
+          if (activeCast === cast) cast.playerState = "PLAYING";
+          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
+        });
+      }
+      if (action === "volume") {
+        var vol = Math.max(0, Math.min(1, Number(body.value)));
+        return cast.client.setVolume(vol, function () {
+          if (activeCast === cast) cast.volume = vol;
+          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
+        });
+      }
+      if (action === "subtitle") {
+        var sIdx = parseInt(body.value, 10);
+        cast.subIndex = isNaN(sIdx) ? -1 : sIdx;
+        if (cast.device && (cast.device.type === "dlna" || cast.device.type === "roku")) {
+          var curPosS = Math.floor((cast.seekOffset || 0) + (cast.currentTime || 0));
+          return launchCastMediaOnCurrentSession(curPosS, cast.audioIndex, cast.subIndex, function (sErr, snap) {
+            if (sErr) return sendJson(res, 502, { ok: false, error: sErr.message });
+            sendJson(res, 200, { ok: true, status: snap });
+          });
+        }
+        return cast.client.setSubtitle(cast.subIndex >= 0 ? cast.subIndex + 1 : 0, function () {
+          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
+        });
+      }
+      if (action === "seek") {
+        var target = Math.max(0, Math.floor(Number(body.value) || 0));
+        // Seek instantáneo nativo si el destino ya está dentro del búfer HLS generado (0ms!)
+        if (cast.client && cast.client.supportsNativeSeek && cast.hlsId) {
+          var transcodedSec = streamEngine.getTranscodedDuration(cast.hlsId);
+          var winStart = cast.seekOffset || 0;
+          var winEnd = winStart + transcodedSec - 4;
+          if (target >= winStart && target <= winEnd) {
+            var rel = target - winStart;
+            return cast.client.seek(rel, function (skErr) {
+              if (!skErr && activeCast === cast) {
+                cast.currentTime = rel;
+                return sendJson(res, 200, { ok: true, instantSeek: true, status: getCastStatusSnapshot() });
+              }
+              if (activeCast !== cast) return sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
+              launchCastMediaOnCurrentSession(target, cast.audioIndex, cast.subIndex, function (sErr, snap) {
+                if (sErr) return sendJson(res, 502, { ok: false, error: sErr.message });
+                sendJson(res, 200, { ok: true, status: snap });
+              });
+            });
+          }
+        }
+        return launchCastMediaOnCurrentSession(target, cast.audioIndex, cast.subIndex, function (sErr, snap) {
+          if (sErr) return sendJson(res, 502, { ok: false, error: sErr.message });
+          sendJson(res, 200, { ok: true, status: snap });
+        });
+      }
+      if (action === "audio") {
+        var newAudio = Math.max(0, parseInt(body.value, 10) || 0);
+        var curPos = Math.floor((cast.seekOffset || 0) + (cast.currentTime || 0));
+        return launchCastMediaOnCurrentSession(curPos, newAudio, cast.subIndex, function (aErr, snap) {
+          if (aErr) return sendJson(res, 502, { ok: false, error: aErr.message });
+          sendJson(res, 200, { ok: true, status: snap });
+        });
+      }
+      if (action === "quality") {
+        cast.maxHeight = Math.max(0, parseInt(body.value, 10) || 0);
+        var curPosQ = Math.floor((cast.seekOffset || 0) + (cast.currentTime || 0));
+        return launchCastMediaOnCurrentSession(curPosQ, cast.audioIndex, cast.subIndex, function (qErr, snap) {
+          if (qErr) return sendJson(res, 502, { ok: false, error: qErr.message });
+          sendJson(res, 200, { ok: true, status: snap });
+        });
+      }
+      if (action === "nextEpisode") {
+        return advanceCastEpisode(1, false, function (nErr, snap) {
+          if (nErr) return sendJson(res, 400, { ok: false, error: nErr.message });
+          sendJson(res, 200, { ok: true, status: snap });
+        });
+      }
+      if (action === "prevEpisode") {
+        return advanceCastEpisode(-1, false, function (pErr, snap) {
+          if (pErr) return sendJson(res, 400, { ok: false, error: pErr.message });
+          sendJson(res, 200, { ok: true, status: snap });
+        });
+      }
+      if (action === "toggleAutoNext") {
+        cast.autoNextEnabled = body.value !== undefined ? !!body.value : !cast.autoNextEnabled;
+        return sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
+      }
+      sendJson(res, 400, { ok: false, error: "Acción desconocida: " + action });
+    });
+  }
+
+  // API VOD directa (home, search, detail)
+  if (pathname === "/api/home" || pathname === "/api/search" || pathname === "/api/detail") {
     var cmd = pathname.slice(5);
     var payload = {};
     if (u.query && u.query.q) {
-      try {
-        payload = JSON.parse(u.query.q);
-      } catch (e) {}
+      try { payload = JSON.parse(u.query.q); } catch (e) {}
     }
-    return callApi(cmd, payload, function (err, data) {
-      if (err) {
-        res.writeHead(502, { "Content-Type": "application/json" });
-        return res.end(JSON.stringify({ returnValue: false, errorText: err.message }));
-      }
-      var rewritten = rewriteLocalhost(data, hostHeader);
-      if (rewritten && rewritten.proxyPath) {
-        rewritten.proxyPath = ensureAacParam(rewritten.proxyPath);
-      }
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Access-Control-Allow-Origin": "*",
-      });
-      res.end(JSON.stringify(rewritten));
-    });
-  }
-
-  // Lista M3U de Películas (VOD) para Kodi / VLC / Jellyfin
-  if (pathname === "/vod.m3u") {
-    return callApi("home", { root: "movies", pageNum: 1 }, function (err, data) {
-      var lines = ["#EXTM3U"];
-      var items = (data && data.items) || [];
-      for (var i = 0; i < items.length; i++) {
-        var it = items[i];
-        if (!it || !it.id) continue;
-        var logo = it.poster ? ' tvg-logo="' + it.poster + '"' : "";
-        var grp = it.row || "Películas";
-        var label = it.title + (it.year && it.year !== "—" ? " (" + it.year + ")" : "");
-        lines.push('#EXTINF:-1' + logo + ' group-title="' + grp.replace(/"/g, "") + '",' + label);
-        lines.push(baseOrigin + "/vod/" + encodeURIComponent(it.id) + "/stream.mp4");
-      }
-      res.writeHead(200, {
-        "Content-Type": "audio/x-mpegurl; charset=utf-8",
-        "Content-Disposition": 'inline; filename="vod.m3u"',
-        "Access-Control-Allow-Origin": "*",
-      });
-      res.end(lines.join("\n") + "\n");
-    });
-  }
-
-  // Lista M3U de Series: una entrada por episodio.
-  if (pathname === "/series.m3u") {
-    return callApi("home", { root: "series", pageNum: 1 }, function (err, data) {
-      if (err) {
-        res.writeHead(502, { "Content-Type": "text/plain" });
-        return res.end("Error cargando series");
-      }
-      var items = (data && data.items) || [];
-      var lines = ["#EXTM3U"];
-      var idx = 0;
-      function next() {
-        if (idx >= items.length) {
-          res.writeHead(200, {
-            "Content-Type": "audio/x-mpegurl; charset=utf-8",
-            "Content-Disposition": 'inline; filename="series.m3u"',
-            "Access-Control-Allow-Origin": "*",
-          });
-          return res.end(lines.join("\n") + "\n");
-        }
-        var show = items[idx++];
-        if (!show || !show.id) return next();
-        callApi("detail", { contentId: show.id }, function (detailErr, detail) {
-          var eps = (!detailErr && detail && detail.episodes) || [];
-          for (var i = 0; i < eps.length; i++) {
-            var ep = eps[i];
-            if (!ep || !ep.id) continue;
-            var epTitle = show.title + " - S01E" + (ep.number < 10 ? "0" : "") + ep.number +
-              (ep.title ? " " + ep.title : "");
-            lines.push("#EXTINF:-1 tvg-name=\"" + epTitle.replace(/"/g, "") +
-              "\" group-title=\"" + (show.title || "Series").replace(/"/g, "") + "\"," + epTitle);
-            lines.push(baseOrigin + "/vod/" + encodeURIComponent(ep.id) +
-              "/stream.mp4?seriesId=" + encodeURIComponent(show.id));
-          }
-          next();
-        });
-      }
-      next();
-    });
-  }
-
-  // =========================================================================
-  // RESOLUCIÓN AL VUELO DE PELÍCULAS Y SERIES (/vod/:id/stream.mp4)
-  // =========================================================================
-  var vodMatch = /^\/vod\/([^\/]+)\/stream\.(mp4|ts)$/.exec(pathname);
-  if (vodMatch) {
-    var contentId = decodeURIComponent(vodMatch[1]);
-    var seriesContentId = (u.query && u.query.seriesId) || "";
-    var cacheKey = contentId + ":" + seriesContentId;
-    var cachedVod = vodResolveCache[cacheKey];
-    if (cachedVod && Date.now() - cachedVod.at < VOD_RESOLVE_TTL && cachedVod.data) {
-      var rwCached = rewriteLocalhost(cachedVod.data, hostHeader);
-      res.writeHead(302, {
-        Location: cachedVod.isRelay ? ensureAacParam(rwCached.proxyPath) : rwCached.proxyPath,
-        "Access-Control-Allow-Origin": "*",
-      });
-      return res.end();
-    }
-    return callApi("resolve", { contentId: contentId, seriesContentId: seriesContentId }, function (err, data) {
-      if (!err && data && data.returnValue && data.proxyPath) {
-        vodResolveCache[cacheKey] = { at: Date.now(), data: data, isRelay: false };
-        var rw = rewriteLocalhost(data, hostHeader);
-        res.writeHead(302, { Location: rw.proxyPath, "Access-Control-Allow-Origin": "*" });
-        return res.end();
-      }
-      var errMsg = (err && err.message) || (data && data.errorText) || "Error resolviendo VOD";
-      if (isSessionOrGeoError(errMsg)) {
-        console.error("[vod] fallo de sesión/región (sin reintento lento):", errMsg);
-        res.writeHead(503, { "Content-Type": "text/plain; charset=utf-8" });
-        return res.end("Sesión del portal no disponible temporalmente: " + errMsg);
-      }
-      return callApi("resolveSmooth", { contentId: contentId, seriesContentId: seriesContentId, container: "mp4", audioPreference: "es-lat" }, function (err2, data2) {
-        if (err2 || !data2 || !data2.proxyPath) {
-          res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
-          return res.end("Error resolviendo VOD: " + ((err2 && err2.message) || (data2 && data2.errorText) || errMsg));
-        }
-        vodResolveCache[cacheKey] = { at: Date.now(), data: data2, isRelay: true };
-        var rw2 = rewriteLocalhost(data2, hostHeader);
-        res.writeHead(302, {
-          Location: ensureAacParam(rw2.proxyPath),
-          "Access-Control-Allow-Origin": "*",
-        });
-        res.end();
-      });
+    return callVod(cmd, payload, function (err, data) {
+      if (err) return sendJson(res, 502, { returnValue: false, errorText: err.message });
+      sendJson(res, 200, data, req);
     });
   }
 
@@ -631,11 +1625,50 @@ var webServer = http.createServer(function (req, res) {
   res.end("Not found");
 });
 
+// Apagado limpio
+var shuttingDown = false;
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log("[jellytv] Recibida señal " + signal + ", limpiando procesos FFmpeg y cachés...");
+  try { clearInterval(pruneInterval); } catch (e) {}
+  teardownActiveCast(false);
+  streamEngine.shutdownAll();
+  flushUserStateSync();
+  catalogEngine.flushCacheSync();
+  try { webServer.close(); } catch (e) {}
+  setTimeout(function () { process.exit(0); }, 250);
+}
+process.on("SIGTERM", function () { gracefulShutdown("SIGTERM"); });
+process.on("SIGINT", function () { gracefulShutdown("SIGINT"); });
+
 webServer.listen(WEB_PORT, "0.0.0.0", function () {
   console.log("=================================================================");
-  console.log("  JELLYTV VOD BACKEND ACTIVO (Solo Películas y Series)");
-  console.log("  - Estado / Health         : http://" + LAN_IP + ":" + WEB_PORT + "/health");
-  console.log("  - Lista M3U Películas VOD : http://" + LAN_IP + ":" + WEB_PORT + "/vod.m3u");
-  console.log("  - Lista M3U Series        : http://" + LAN_IP + ":" + WEB_PORT + "/series.m3u");
+  console.log("  JELLYTV PLATAFORMA WEB v" + pkg.version);
+  console.log("  - App Web        : http://" + LAN_IP + ":" + WEB_PORT);
+  console.log("  - Cast TV Auto   : Google TV · Samsung Smart TV · Roku");
+  console.log("  - Streaming      : HLS + " + (streamEngine.HAS_VAAPI ? "VA-API HW H.264" : "CPU libx264") + (streamEngine.HAS_FFPROBE ? " + FFprobe" : ""));
+  console.log("  - Health         : http://" + LAN_IP + ":" + WEB_PORT + "/health");
   console.log("=================================================================");
+
+  // Descubrimiento inicial de TVs en segundo plano (0ms al abrir el modal de TVs)
+  setTimeout(function () {
+    castEngine.discoverDevices(LAN_IP, function (_, devs) {
+      console.log("[cast] descubrimiento inicial: " + (devs ? devs.length : 0) + " TV(s) detectada(s)");
+    });
+  }, 1500);
+
+  // Refresco periódico silencioso de TVs cada 90s
+  var tvTimer = setInterval(function () {
+    castEngine.discoverDevices(LAN_IP, function () {});
+  }, 90000);
+  if (tvTimer.unref) tvTimer.unref();
+
+  // Pre-calentar índice local y cachés semanales de plataformas en segundo plano
+  setTimeout(function () {
+    callVod("home", { root: "movies", pageNum: 1 }, function () {});
+    callVod("home", { root: "series", pageNum: 1 }, function () {});
+    callVod("home", { root: "featured", pageNum: 1 }, function () {});
+    catalogEngine.startBackgroundWarmup(callVod);
+  }, 2500);
 });

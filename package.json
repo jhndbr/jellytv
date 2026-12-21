@@ -1,12 +1,11 @@
 {
-  "name": "com.webosflux.xuptertv.fidelity.service",
-  "version": "3.1.86",
-  "description": "XuperTV VOD catalog and Jellyfin Movies/Series resolver",
-  "main": "index.js",
+  "name": "jellytv-web",
+  "version": "4.0.0",
+  "description": "JellyTV — Plataforma web de Películas, Series, Catálogos Stremio y Cast a TV (Google TV, Samsung, Roku)",
+  "main": "standalone-server.js",
   "private": true,
   "scripts": {
     "start": "node standalone-server.js",
-    "export-strm": "node export-strm.js",
-    "test": "node --check standalone-server.js && node --check export-strm.js && node --check index.js"
+    "test": "node --check standalone-server.js && node --check stream-engine.js && node --check cast-engine.js && node --check catalog-engine.js && node --check public/app.js"
   }
 }

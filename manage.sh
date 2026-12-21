@@ -2,8 +2,8 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PID_FILE="/tmp/xuper-standalone.pid"
-LOG_FILE="/tmp/xuper-standalone.log"
+PID_FILE="/tmp/jellytv-web.pid"
+LOG_FILE="/tmp/jellytv-web.log"
 WEB_PORT="${WEB_PORT:-8920}"
 
 get_lan_ip() {
@@ -21,23 +21,18 @@ is_running() {
   return 1
 }
 
-ensure_dirs() {
-  mkdir -p "$DIR/jellyfin/config" "$DIR/jellyfin/cache" "$DIR/media-library/Movies" "$DIR/media-library/Shows"
-}
-
 cmd_start() {
-  ensure_dirs
   if is_running; then
-    echo "[✓] El backend XuperTV ya está corriendo (PID: $(cat "$PID_FILE"))."
+    echo "[✓] JellyTV Web ya está corriendo (PID: $(cat "$PID_FILE"))."
     cmd_urls
     return 0
   fi
 
-  fuser -k 8910/tcp 2>/dev/null || true
-  fuser -k 8787/tcp 2>/dev/null || true
+  # Limpiar cualquier proceso previo en los puertos utilizados
   fuser -k "${WEB_PORT}/tcp" 2>/dev/null || true
+  rm -f /tmp/xuper-standalone.pid
 
-  echo "[*] Iniciando XuperTV Backend..."
+  echo "[*] Iniciando JellyTV Plataforma Web..."
   cd "$DIR"
   setsid node "$DIR/standalone-server.js" </dev/null >"$LOG_FILE" 2>&1 &
   local pid=$!
@@ -45,11 +40,11 @@ cmd_start() {
   sleep 2
 
   if is_running; then
-    echo "[✓] Servicio levantado correctamente (PID: $pid)."
+    echo "[✓] JellyTV Web levantado correctamente (PID: $pid)."
     cmd_urls
   else
-    echo "[✗] Error al levantar el servicio. Revisa los logs:"
-    tail -n 25 "$LOG_FILE"
+    echo "[✗] Error al iniciar JellyTV Web. Últimas líneas del log:"
+    tail -n 30 "$LOG_FILE"
     exit 1
   fi
 }
@@ -58,60 +53,34 @@ cmd_stop() {
   if is_running; then
     local pid
     pid="$(cat "$PID_FILE")"
-    echo "[*] Deteniendo servicio (PID: $pid)..."
-    kill "$pid" 2>/dev/null || true
-    sleep 1
+    echo "[*] Deteniendo JellyTV Web (PID: $pid)..."
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.4
+    done
     kill -9 "$pid" 2>/dev/null || true
     rm -f "$PID_FILE"
     echo "[✓] Servicio detenido."
   else
-    echo "[i] Limpiando puertos 8910/8787/${WEB_PORT}..."
-    fuser -k 8910/tcp 2>/dev/null || true
-    fuser -k 8787/tcp 2>/dev/null || true
+    echo "[i] Limpiando puerto ${WEB_PORT}..."
     fuser -k "${WEB_PORT}/tcp" 2>/dev/null || true
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" /tmp/xuper-standalone.pid
   fi
-}
-
-cmd_jellyfin_start() {
-  ensure_dirs
-  if ! is_running; then
-    cmd_start
-  fi
-  echo "[*] Levantando contenedor Jellyfin en Docker..."
-  cd "$DIR"
-  docker compose up -d
-  local ip
-  ip="$(get_lan_ip)"
-  echo "[✓] Jellyfin está corriendo en: http://${ip}:8096"
-}
-
-cmd_jellyfin_stop() {
-  echo "[*] Deteniendo contenedor Jellyfin..."
-  cd "$DIR"
-  docker compose down
-  echo "[✓] Jellyfin detenido."
 }
 
 cmd_status() {
   if is_running; then
-    echo "[✓] BACKEND XUPERTV: ACTIVO (PID: $(cat "$PID_FILE"))"
+    echo "[✓] JELLYTV WEB: ACTIVO (PID: $(cat "$PID_FILE"))"
   else
-    echo "[✗] BACKEND XUPERTV: DETENIDO"
+    echo "[✗] JELLYTV WEB: DETENIDO (ejecuta: ./manage.sh start)"
   fi
-
-  if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^xupertv-jellyfin$'; then
-    echo "[✓] JELLYFIN DOCKER : ACTIVO (http://$(get_lan_ip):8096)"
-  else
-    echo "[✗] JELLYFIN DOCKER : DETENIDO (ejecuta: ./manage.sh jellyfin-start)"
-  fi
-
   echo ""
   cmd_urls
   if is_running; then
     echo ""
-    echo "--- Estado de /ping ---"
-    curl -s "http://127.0.0.1:8910/ping" | jq '{version, uptime, relayAvailable, seeds: {pool: .seeds.pool, total: .seeds.total}, session}' 2>/dev/null || true
+    echo "--- /health ---"
+    curl -s "http://127.0.0.1:${WEB_PORT}/health" | jq '{ok, version, uptime, vaapi, ffprobe, discoveredTvs, activeCast, streams, caches, session: {ready: .session.ready}}' 2>/dev/null || true
   fi
 }
 
@@ -119,46 +88,28 @@ cmd_urls() {
   local ip
   ip="$(get_lan_ip)"
   echo "================================================================="
-  echo "  1. JELLYFIN SERVER (Para TV, Celular y Navegador):"
-  echo "     -> Panel Jellyfin : http://${ip}:8096"
-  echo "     -> Carpeta Pelis  (dentro de Jellyfin): /media/Movies"
-  echo "     -> Carpeta Series (dentro de Jellyfin): /media/Shows"
-  echo "     -> Sintonizador HDHomeRun (Live TV)   : http://${ip}:${WEB_PORT}"
-  echo "     -> Sintonizador M3U (Live TV)         : http://${ip}:${WEB_PORT}/playlist.m3u"
-  echo ""
-  echo "  2. EXPORTAR / ACTUALIZAR PELÍCULAS Y SERIES (.strm):"
-  echo "     -> Ejecuta: ./manage.sh export-strm"
+  echo "  JELLYTV — PLATAFORMA WEB (Películas, Series, Catálogos & Cast)"
+  echo "     -> En esta PC   : http://localhost:${WEB_PORT}"
+  echo "     -> En red local : http://${ip}:${WEB_PORT}"
+  echo "     -> Health       : http://${ip}:${WEB_PORT}/health"
   echo "================================================================="
 }
 
-cmd_export_strm() {
-  ensure_dirs
-  if ! is_running; then
-    cmd_start
-  fi
-  node "$DIR/export-strm.js"
-}
-
 cmd_logs() {
-  echo "[*] Mostrando logs en tiempo real ($LOG_FILE) - Presiona Ctrl+C para salir"
+  echo "[*] Logs en tiempo real ($LOG_FILE) — Ctrl+C para salir"
   touch "$LOG_FILE"
-  tail -n 40 -f "$LOG_FILE"
+  tail -n 50 -f "$LOG_FILE"
 }
 
 case "${1:-help}" in
-  start)          cmd_start ;;
-  stop)           cmd_stop ;;
-  restart)        cmd_stop; cmd_start ;;
-  jellyfin-start) cmd_jellyfin_start ;;
-  jellyfin-stop)  cmd_jellyfin_stop ;;
-  up)             cmd_jellyfin_start ;;
-  down)           cmd_jellyfin_stop; cmd_stop ;;
-  status)         cmd_status ;;
-  urls)           cmd_urls ;;
-  export-strm)    cmd_export_strm ;;
-  logs)           cmd_logs ;;
+  start|up)    cmd_start ;;
+  stop|down)   cmd_stop ;;
+  restart)     cmd_stop; cmd_start ;;
+  status)      cmd_status ;;
+  urls)        cmd_urls ;;
+  logs)        cmd_logs ;;
   *)
-    echo "Uso: $0 {start|stop|restart|jellyfin-start|jellyfin-stop|up|down|status|urls|export-strm|logs}"
+    echo "Uso: $0 {start|stop|restart|status|urls|logs}"
     exit 1
     ;;
 esac
