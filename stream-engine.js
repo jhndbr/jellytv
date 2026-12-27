@@ -238,7 +238,16 @@ function pushCommonInputArgs(args, inputUrl, opts) {
   args.push("-map", "0:v:0", "-map", "0:a:" + Math.max(0, opts.audio || 0) + "?");
 }
 
-function pushVideoEncodeArgs(args, plan, forTsOrHls) {
+var HLS_SEGMENT_SECONDS = 4;
+
+function resolveVideoBitrate(effectiveHeight) {
+  var h = Number(effectiveHeight) || 0;
+  if (h > 0 && h <= 480) return { bitrate: "1200k", maxrate: "1800k", bufsize: "3600k" };
+  if (h > 0 && h <= 720) return { bitrate: "2600k", maxrate: "3800k", bufsize: "7600k" };
+  return { bitrate: "4500k", maxrate: "6500k", bufsize: "13000k" };
+}
+
+function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   if (!plan.transcode) {
     args.push("-c:v", "copy");
     if (forTsOrHls) {
@@ -248,6 +257,9 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls) {
     return;
   }
   var maxH = Number(plan.maxHeight) || 0;
+  var effectiveH = maxH > 0 ? maxH : (entry && Number(entry.height)) || 0;
+  var br = resolveVideoBitrate(effectiveH);
+  var keyframeExpr = "expr:gte(t,n_forced*" + HLS_SEGMENT_SECONDS + ")";
   if (plan.useVaapi) {
     var vf = maxH > 0
       ? "format=nv12,hwupload,scale_vaapi=w=-2:h=" + maxH
@@ -257,10 +269,15 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls) {
       "-c:v", "h264_vaapi",
       "-profile:v", "main",
       "-level", "41",
-      "-qp", "22",
+      "-rc_mode", "VBR",
+      "-b:v", br.bitrate,
+      "-maxrate", br.maxrate,
+      "-bufsize", br.bufsize,
       "-bf", "0",
-      "-g", "72"
+      "-g", "240",
+      "-idr_interval", "0"
     );
+    if (forTsOrHls) args.push("-force_key_frames", keyframeExpr);
   } else {
     if (maxH > 0) {
       args.push("-vf", "scale=-2:" + maxH + ",format=yuv420p");
@@ -271,11 +288,15 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls) {
       "-c:v", "libx264",
       "-preset", "veryfast",
       "-crf", "22",
+      "-maxrate", br.maxrate,
+      "-bufsize", br.bufsize,
       "-profile:v", "high",
       "-level", "4.1",
-      "-g", "72",
+      "-g", "240",
+      "-keyint_min", "48",
       "-sc_threshold", "0"
     );
+    if (forTsOrHls) args.push("-force_key_frames", keyframeExpr);
   }
 }
 
@@ -391,12 +412,11 @@ function startHlsSession(entry, opts, cb) {
       start: opts.start || 0,
       audio: opts.audio || 0,
     });
-    pushVideoEncodeArgs(args, plan, true);
+    pushVideoEncodeArgs(args, plan, true, entry);
     pushAudioEncodeArgs(args);
     args.push(
       "-f", "hls",
-      "-hls_time", "3",
-      "-hls_init_time", "2",
+      "-hls_time", String(HLS_SEGMENT_SECONDS),
       "-hls_list_size", "0",
       "-hls_playlist_type", "event",
       "-hls_flags", "independent_segments+temp_file",
@@ -415,7 +435,35 @@ function startHlsSession(entry, opts, cb) {
     var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
     activeFf = ff;
     var settled = false;
-    var deadline = Date.now() + 20000;
+    var firstSegAt = 0;
+    var deadline = Date.now() + 22000;
+
+    function resolveReadySession(endedCleanly) {
+      if (settled) return;
+      settled = true;
+      clearInterval(pollTimer);
+      if (activePollTimer === pollTimer) activePollTimer = null;
+      if (aborted) {
+        try { ff.kill("SIGKILL"); } catch (e) {}
+        rmDirSafe(outDir);
+        return finishCb(new Error("Sesión cancelada"));
+      }
+      var sess = {
+        hlsId: hlsId,
+        ownerKey: ownerKey,
+        hlsDir: outDir,
+        ff: endedCleanly ? null : ff,
+        modeLabel: modeLabel,
+        startOffset: opts.start || 0,
+        createdAt: Date.now(),
+        lastAccessAt: Date.now(),
+        endedCleanly: !!endedCleanly,
+      };
+      hlsSessions[hlsId] = sess;
+      if (ownerKey) ownerToHls[ownerKey] = hlsId;
+      if (endedCleanly && typeof opts.onEndedCleanly === "function") opts.onEndedCleanly(hlsId);
+      return finishCb(null, sess);
+    }
 
     ff.stderr.on("data", function (c) {
       var line = String(c || "").trim();
@@ -430,28 +478,11 @@ function startHlsSession(entry, opts, cb) {
         if (fs.existsSync(m3u8Path)) {
           var content = fs.readFileSync(m3u8Path, "utf8");
           if (/seg_00000\.ts/.test(content)) {
-            settled = true;
-            clearInterval(pollTimer);
-            if (activePollTimer === pollTimer) activePollTimer = null;
-            if (aborted) {
-              try { ff.kill("SIGKILL"); } catch (e) {}
-              rmDirSafe(outDir);
-              return finishCb(new Error("Sesión cancelada"));
+            if (!firstSegAt) firstSegAt = Date.now();
+            // Esperar 2 segmentos (~8s) para que Google TV no arranque seco; tope 2.5s extra si el origen va lento
+            if (/seg_00001\.ts/.test(content) || /#EXT-X-ENDLIST/.test(content) || Date.now() - firstSegAt > 2500) {
+              return resolveReadySession(/#EXT-X-ENDLIST/.test(content));
             }
-            var sess = {
-              hlsId: hlsId,
-              ownerKey: ownerKey,
-              hlsDir: outDir,
-              ff: ff,
-              modeLabel: modeLabel,
-              startOffset: opts.start || 0,
-              createdAt: Date.now(),
-              lastAccessAt: Date.now(),
-              endedCleanly: false,
-            };
-            hlsSessions[hlsId] = sess;
-            if (ownerKey) ownerToHls[ownerKey] = hlsId;
-            return finishCb(null, sess);
           }
         }
       } catch (e) {}
@@ -495,6 +526,9 @@ function startHlsSession(entry, opts, cb) {
           }
         }
         return;
+      }
+      if (code === 0 && !aborted && firstSegAt > 0) {
+        return resolveReadySession(true);
       }
       settled = true;
       clearInterval(pollTimer);
@@ -647,7 +681,7 @@ function streamDlnaTs(entry, req, res, callbacks) {
       start: entry.start || 0,
       audio: entry.audio || 0,
     });
-    pushVideoEncodeArgs(args, plan, true);
+    pushVideoEncodeArgs(args, plan, true, entry);
     pushAudioEncodeArgs(args);
     args.push("-flush_packets", "1", "-mpegts_flags", "+resend_headers", "-f", "mpegts", "pipe:1");
 
@@ -752,7 +786,7 @@ function streamWebMp4(entry, opts, req, res) {
       start: opts.start || 0,
       audio: opts.audio || 0,
     });
-    pushVideoEncodeArgs(args, plan, false);
+    pushVideoEncodeArgs(args, plan, false, entry);
     pushAudioEncodeArgs(args);
     args.push(
       "-avoid_negative_ts", "make_zero",

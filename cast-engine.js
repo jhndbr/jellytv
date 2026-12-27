@@ -823,9 +823,10 @@ function createChromecastClient(host, port, onUpdate, onClose) {
             };
           });
           var activeTracks = opts.activeSubTrackId > 0 ? [opts.activeSubTrackId] : [];
+          var contentType = opts.contentType || "application/vnd.apple.mpegurl";
           var media = {
             contentId: opts.url,
-            contentType: opts.contentType || "application/vnd.apple.mpegurl",
+            contentType: contentType,
             streamType: "BUFFERED",
             metadata: {
               metadataType: 0,
@@ -841,6 +842,10 @@ function createChromecastClient(host, port, onUpdate, onClose) {
               fontScale: 1.1,
             },
           };
+          if (/mpegurl/i.test(contentType)) {
+            media.hlsSegmentFormat = "TS";
+            media.hlsVideoSegmentFormat = "MPEG2_TS";
+          }
           var rId = reqId++;
           activeLoadReqId = rId;
           waitFor(function (msg, data) {
