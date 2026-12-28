@@ -7,7 +7,9 @@
   const LS_RECENT_SEARCH = "jellytv_recent_search_v1";
   const LS_RAIL_EXPANDED = "jellytv_rail_expanded_v1";
   const LS_THEME = "jellytv_theme_v1";
+  const LS_PREFS = "jellytv_prefs_v1";
   const SS_CAST_MINIMIZED = "jellytv_cast_minimized_v1";
+  const SEEK_STEP = 10;
   const CLIENT_SID = "w" + Math.random().toString(36).slice(2, 10);
 
   const $ = (id) => document.getElementById(id);
@@ -33,6 +35,9 @@
   const contentRootEl = $("content-root");
   const loadMoreWrapEl = $("load-more-wrap");
   const loadMoreBtn = $("load-more-btn");
+  const resumeStripEl = $("resume-strip");
+  const mobileNavEl = $("mobile-nav");
+  const mobileSubnavEl = $("mobile-subnav");
 
   const detailModal = $("detail-modal");
   const detailBody = $("detail-body");
@@ -64,6 +69,11 @@
   const audioWrap = $("audio-wrap");
   const audioSelect = $("audio-select");
   const subSelect = $("sub-select");
+  const btnPip = $("btn-pip");
+  const playerAutoNextEl = $("player-autonext");
+  const playerAutoNextTitle = $("player-autonext-title");
+  const playerAutoNextSub = $("player-autonext-sub");
+  const playerGestureToast = $("player-gesture-toast");
 
   const openCastBtn = $("open-cast-btn");
   const castNavIcon = $("cast-nav-icon");
@@ -135,6 +145,15 @@
     homeCache: {},
     detailCache: {},
     activeCategory: "all",
+    filters: { genre: "all", year: "all", sort: "relevance" },
+    baseRoute: { view: "home", params: {} },
+    openDetailId: "",
+    searchAbort: null,
+    searchReqToken: 0,
+    suggestAbort: null,
+    suggestTimer: null,
+    wakeLock: null,
+    prefs: Object.assign({ audioLang: "", subLang: "", volume: 1, muted: false, maxHeight: 0 }, loadJson(LS_PREFS, {})),
     hls: null,
     player: {
       active: false,
@@ -156,6 +175,8 @@
       seekingDrag: false,
       lastSavedAt: 0,
       playNonce: 0,
+      autoNextTimer: null,
+      lastSubIndex: -1,
     },
     cast: {
       devices: [],
@@ -397,10 +418,23 @@
     syncUserStateToServer({ progressKey: keyId, progressEntry: entry });
   }
 
-  async function api(cmd, payload = {}) {
+  async function api(cmd, payload = {}, opts = {}) {
     const q = encodeURIComponent(JSON.stringify(payload));
-    const r = await fetch(`/api/${cmd}?q=${q}`);
-    return r.json();
+    const r = await fetch(`/api/${cmd}?q=${q}`, opts.signal ? { signal: opts.signal } : undefined);
+    let data;
+    try {
+      data = await r.json();
+    } catch (e) {
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      throw e;
+    }
+    if (data && data.returnValue === false) {
+      throw new Error(data.errorText || `HTTP ${r.status}`);
+    }
+    if (!r.ok) {
+      throw new Error((data && (data.errorText || data.error)) || `HTTP ${r.status}`);
+    }
+    return data;
   }
 
   function syncSliderFill(el) {
@@ -418,12 +452,472 @@
     });
   }
 
+  // ==================== PREFERENCIAS PERSISTENTES ====================
+  function savePrefs(patch) {
+    state.prefs = Object.assign({}, state.prefs || {}, patch || {});
+    saveJson(LS_PREFS, state.prefs);
+  }
+  function langFamily(v) {
+    const c = String(v || "").toLowerCase().trim();
+    if (/^(es|spa|esp|spanish)/.test(c) || /espa[ñn]ol|latino/.test(c)) return "es";
+    if (/^(en|eng|ing|english)/.test(c) || /ingl[eé]s|english/.test(c)) return "en";
+    if (/^(pt|por|bra|portuguese)/.test(c) || /portugu[eé]s/.test(c)) return "pt";
+    if (/^(fr|fre|fra|french)/.test(c) || /franc[eé]s/.test(c)) return "fr";
+    if (/^(ja|jpn|japanese)/.test(c)) return "ja";
+    if (/^(ko|kor|korean)/.test(c)) return "ko";
+    if (/^(it|ita|italian)/.test(c)) return "it";
+    if (/^(de|ger|deu|german)/.test(c)) return "de";
+    return c.slice(0, 2);
+  }
+  function pickPreferredAudioIndex(audios, defaultIdx, prefCode) {
+    if (!Array.isArray(audios) || !audios.length) return Number(defaultIdx) || 0;
+    if (prefCode) {
+      const fam = langFamily(prefCode);
+      const found = audios.find((a) => langFamily(a.code || a.label) === fam);
+      if (found && found.index !== undefined) return Number(found.index);
+      const foundIdx = audios.findIndex((a) => langFamily(a.code || a.label) === fam);
+      if (foundIdx >= 0) return Number(audios[foundIdx].index !== undefined ? audios[foundIdx].index : foundIdx);
+    }
+    return Number(defaultIdx) || 0;
+  }
+  function findPreferredSubtitleIndex(subs, prefLang) {
+    if (!Array.isArray(subs) || !subs.length || !prefLang) return -1;
+    const fam = langFamily(prefLang);
+    let idx = subs.findIndex((s) => langFamily(s.lang || s.label) === fam);
+    if (idx < 0) idx = subs.findIndex((s) => String(s.label || "").toLowerCase().includes(String(prefLang).toLowerCase()));
+    return idx;
+  }
+
+  // ==================== FOCUS TRAP PARA MODALES / REPRODUCTOR ====================
+  const FOCUSABLE_SEL = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+  const focusTraps = { detail: null, cast: null, player: null };
+
+  function getFocusableElements(container) {
+    return Array.from(container.querySelectorAll(FOCUSABLE_SEL)).filter((el) => {
+      if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true") return false;
+      return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    });
+  }
+  function anyOverlayOpen() {
+    return !detailModal.classList.contains("hidden") || !playerOverlay.classList.contains("hidden") || !castModal.classList.contains("hidden");
+  }
+  function updateAppInert() {
+    const inert = anyOverlayOpen();
+    [appShell, mobileNavEl, scrollTopBtn].forEach((el) => {
+      if (!el) return;
+      if (inert) {
+        el.setAttribute("inert", "");
+        el.setAttribute("aria-hidden", "true");
+      } else {
+        el.removeAttribute("inert");
+        el.removeAttribute("aria-hidden");
+      }
+    });
+  }
+  function activateFocusTrap(name, container, initialFocus) {
+    if (!container || focusTraps[name]) return;
+    const opener = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
+    const keyHandler = (e) => {
+      if (e.key !== "Tab") return;
+      const items = getFocusableElements(container);
+      if (!items.length) {
+        e.preventDefault();
+        if (typeof container.focus === "function") container.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !container.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !container.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    container.addEventListener("keydown", keyHandler);
+    focusTraps[name] = { opener, keyHandler, container };
+    updateAppInert();
+    requestAnimationFrame(() => {
+      if (container.classList.contains("hidden")) return;
+      const target = initialFocus || getFocusableElements(container)[0] || container;
+      try { target.focus({ preventScroll: true }); } catch { try { target.focus(); } catch {} }
+    });
+  }
+  function deactivateFocusTrap(name, restore = true) {
+    const trap = focusTraps[name];
+    if (!trap) { updateAppInert(); return; }
+    trap.container.removeEventListener("keydown", trap.keyHandler);
+    focusTraps[name] = null;
+    updateAppInert();
+    if (restore && trap.opener && trap.opener.isConnected) {
+      requestAnimationFrame(() => {
+        try { trap.opener.focus({ preventScroll: true }); } catch { try { trap.opener.focus(); } catch {} }
+      });
+    }
+  }
+
+  // ==================== FILTROS COMBINABLES (GÉNERO / AÑO / ORDEN) ====================
+  function getItemGenres(item) {
+    const out = [];
+    const add = (v) => {
+      if (!v) return;
+      String(v).split(/[,/|]/).forEach((part) => {
+        const t = part.trim();
+        if (t && t !== "—" && !out.some((x) => x.toLowerCase() === t.toLowerCase())) out.push(t);
+      });
+    };
+    if ( item ) {
+      if (Array.isArray(item.genres)) item.genres.forEach(add);
+      if (Array.isArray(item.genre)) item.genre.forEach(add);
+      if (typeof item.genres === "string") add(item.genres);
+      if (typeof item.genre === "string") add(item.genre);
+    }
+    return out;
+  }
+  function getItemYear(item) {
+    if (!item) return "";
+    const raw = item.year || item.releaseInfo || "";
+    const m = String(raw).match(/(?:19|20)\d{2}/);
+    return m ? m[0] : "";
+  }
+  function getItemRating(item) {
+    const raw = String((item && (item.imdbRating || item.score)) || "").replace(",", ".");
+    const n = parseFloat(raw);
+    return isFinite(n) ? n : 0;
+  }
+  function applyItemFilters(items, filters) {
+    const f = filters || state.filters || { genre: "all", year: "all", sort: "relevance" };
+    let out = (items || []).slice();
+    if (f.genre && f.genre !== "all") {
+      const target = String(f.genre).toLowerCase();
+      out = out.filter((it) => getItemGenres(it).some((g) => g.toLowerCase() === target));
+    }
+    if (f.year && f.year !== "all") {
+      out = out.filter((it) => getItemYear(it) === String(f.year));
+    }
+    if (f.sort === "rating") {
+      out.sort((a, b) => getItemRating(b) - getItemRating(a));
+    } else if (f.sort === "newest") {
+      out.sort((a, b) => (parseInt(getItemYear(b), 10) || 0) - (parseInt(getItemYear(a), 10) || 0));
+    } else if (f.sort === "az") {
+      out.sort((a, b) => String(a.title || a.name || "").localeCompare(String(b.title || b.name || ""), "es", { sensitivity: "base" }));
+    }
+    return out;
+  }
+  function hasActiveFilters() {
+    const f = state.filters || {};
+    return (f.genre && f.genre !== "all") || (f.year && f.year !== "all") || (f.sort && f.sort !== "relevance");
+  }
+  function renderCombinedFilterBar(opts) {
+    if (!filterBarEl) return;
+    const items = opts.items || [];
+    const f = state.filters;
+    const genreMap = new Map();
+    const yearSet = new Set();
+    items.forEach((it) => {
+      getItemGenres(it).forEach((g) => {
+        const k = g.toLowerCase();
+        if (!genreMap.has(k)) genreMap.set(k, g);
+      });
+      const y = getItemYear(it);
+      if (y) yearSet.add(y);
+    });
+    const genres = Array.from(genreMap.values()).sort((a, b) => a.localeCompare(b, "es", { sensitivity: "base" }));
+    const years = Array.from(yearSet).sort((a, b) => b.localeCompare(a));
+    if (f.genre !== "all" && !genreMap.has(String(f.genre).toLowerCase())) f.genre = "all";
+    if (f.year !== "all" && !yearSet.has(String(f.year))) f.year = "all";
+
+    const sortOptions = [
+      ["relevance", "Relevancia"],
+      ["rating", "Mejor puntuados"],
+      ["newest", "Más recientes"],
+      ["az", "A–Z"],
+    ];
+
+    filterBarEl.classList.add("has-controls");
+    filterBarEl.innerHTML = "";
+
+    const controls = document.createElement("div");
+    controls.className = "filter-controls-row";
+    controls.innerHTML = `
+      <label class="filter-select-field ${f.genre !== "all" ? "active" : ""}" title="Filtrar por género">
+        <span class="ms" aria-hidden="true">category</span>
+        <select data-filter="genre" aria-label="Filtrar por género">
+          <option value="all">Género: Todos</option>
+          ${genres.map((g) => `<option value="${esc(g)}" ${f.genre.toLowerCase() === g.toLowerCase() ? "selected" : ""}>${esc(g)}</option>`).join("")}
+        </select>
+      </label>
+      <label class="filter-select-field ${f.year !== "all" ? "active" : ""}" title="Filtrar por año">
+        <span class="ms" aria-hidden="true">calendar_month</span>
+        <select data-filter="year" aria-label="Filtrar por año">
+          <option value="all">Año: Todos</option>
+          ${years.map((y) => `<option value="${esc(y)}" ${String(f.year) === y ? "selected" : ""}>${esc(y)}</option>`).join("")}
+        </select>
+      </label>
+      <label class="filter-select-field ${f.sort !== "relevance" ? "active" : ""}" title="Ordenar resultados">
+        <span class="ms" aria-hidden="true">sort</span>
+        <select data-filter="sort" aria-label="Ordenar resultados">
+          ${sortOptions.map(([val, label]) => `<option value="${val}" ${f.sort === val ? "selected" : ""}>Orden: ${label}</option>`).join("")}
+        </select>
+      </label>
+    `;
+
+    if (opts.typeOptions && opts.typeOptions.length) {
+      const typeWrap = document.createElement("div");
+      typeWrap.style.display = "inline-flex";
+      typeWrap.style.gap = "6px";
+      typeWrap.style.flexWrap = "wrap";
+      opts.typeOptions.forEach(([val, label]) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "md-filter-chip" + (opts.typeValue === val ? " active" : "");
+        b.textContent = label;
+        b.onclick = () => {
+          if (typeof opts.onTypeChange === "function") opts.onTypeChange(val);
+        };
+        typeWrap.appendChild(b);
+      });
+      controls.appendChild(typeWrap);
+    }
+
+    controls.querySelectorAll("select[data-filter]").forEach((sel) => {
+      sel.onchange = () => {
+        state.filters[sel.dataset.filter] = sel.value;
+        if (typeof opts.onChange === "function") opts.onChange();
+      };
+    });
+    filterBarEl.appendChild(controls);
+
+    if (hasActiveFilters()) {
+      const activeRow = document.createElement("div");
+      activeRow.className = "filter-controls-row";
+      const label = document.createElement("span");
+      label.className = "md-section-label";
+      label.textContent = "Filtros activos:";
+      activeRow.appendChild(label);
+      const addChip = (labelTxt, clearPatch) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "filter-active-chip";
+        chip.innerHTML = `<span>${esc(labelTxt)}</span><span class="ms" aria-hidden="true">close</span>`;
+        chip.onclick = () => {
+          Object.assign(state.filters, clearPatch);
+          if (typeof opts.onChange === "function") opts.onChange();
+        };
+        activeRow.appendChild(chip);
+      };
+      if (f.genre !== "all") addChip(`Género: ${f.genre}`, { genre: "all" });
+      if (f.year !== "all") addChip(`Año: ${f.year}`, { year: "all" });
+      if (f.sort !== "relevance") {
+        const lbl = (sortOptions.find(([v]) => v === f.sort) || [f.sort, f.sort])[1];
+        addChip(`Orden: ${lbl}`, { sort: "relevance" });
+      }
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "md-filter-chip filter-clear-all";
+      clearBtn.innerHTML = '<span class="ms" aria-hidden="true">filter_alt_off</span><span>Limpiar filtros</span>';
+      clearBtn.onclick = () => {
+        state.filters = { genre: "all", year: "all", sort: "relevance" };
+        if (typeof opts.onChange === "function") opts.onChange();
+      };
+      activeRow.appendChild(clearBtn);
+      filterBarEl.appendChild(activeRow);
+    }
+
+    if (opts.categoryNames && opts.categoryNames.length) {
+      const row = document.createElement("div");
+      row.className = "catalog-group";
+      const lbl = document.createElement("span");
+      lbl.className = "md-section-label";
+      lbl.textContent = "Filas:";
+      row.appendChild(lbl);
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.className = "md-filter-chip" + ((!opts.activeCategory || opts.activeCategory === "all") ? " active" : "");
+      allBtn.textContent = "Todas las filas";
+      allBtn.onclick = () => { if (typeof opts.onCategorySelect === "function") opts.onCategorySelect("all"); };
+      row.appendChild(allBtn);
+      opts.categoryNames.forEach((name) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "md-filter-chip" + (opts.activeCategory === name ? " active" : "");
+        b.textContent = name;
+        b.onclick = () => { if (typeof opts.onCategorySelect === "function") opts.onCategorySelect(name); };
+        row.appendChild(b);
+      });
+      filterBarEl.appendChild(row);
+    }
+    filterBarEl.classList.remove("hidden");
+  }
+
+  // ==================== RUTAS / HISTORIAL / MEMORIA DE SCROLL ====================
+  function buildRouteUrl(route) {
+    const r = route || { view: "home", params: {} };
+    const p = r.params || {};
+    if (r.view === "home" || !r.view) return "/";
+    if (["movies", "series", "anime", "kids", "mylist"].includes(r.view)) return "/" + r.view;
+    if (r.view === "explore") {
+      const k = p.exploreKey ? String(p.exploreKey) : "";
+      return "/explore" + (k ? "/" + encodeURIComponent(k) : "");
+    }
+    if (r.view === "catalogs") {
+      const id = p.catalogId || state.catalog.id || "netflix";
+      const type = p.catalogType || state.catalog.type || "movie";
+      let url = "/catalogs/" + encodeURIComponent(id) + "/" + encodeURIComponent(type);
+      const qs = [];
+      if (p.sort) qs.push("sort=" + encodeURIComponent(p.sort));
+      if (p.avail === "all") qs.push("all=1");
+      return url + (qs.length ? "?" + qs.join("&") : "");
+    }
+    if (r.view === "search") {
+      let url = "/search?q=" + encodeURIComponent(p.q || "");
+      if (p.type && p.type !== "all") url += "&type=" + encodeURIComponent(p.type);
+      return url;
+    }
+    return "/";
+  }
+  function routeIdKey(route) {
+    return buildRouteUrl(route || { view: "home", params: {} });
+  }
+  function parseLocationRoute() {
+    const path = (location.pathname || "/").replace(/\/+$/, "") || "/";
+    const q = new URLSearchParams(location.search || "");
+    if (path === "/") return { view: "home", params: {} };
+    const segs = path.split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
+    const first = segs[0];
+    if (["movies", "series", "anime", "kids", "mylist"].includes(first)) return { view: first, params: {} };
+    if (first === "explore") return { view: "explore", params: { exploreKey: segs[1] || "" } };
+    if (first === "catalogs") {
+      return {
+        view: "catalogs",
+        params: {
+          catalogId: segs[1] || "",
+          catalogType: segs[2] || "",
+          sort: q.get("sort") || "",
+          avail: q.get("all") === "1" ? "all" : "",
+        },
+      };
+    }
+    if (first === "search") {
+      return { view: "search", params: { q: q.get("q") || "", type: q.get("type") || "all" } };
+    }
+    if (first === "title" && segs[1]) {
+      return { view: "home", params: {}, detailId: segs[1] };
+    }
+    return { view: "home", params: {} };
+  }
+  const scrollPositions = new Map();
+  let scrollSaveTimer = null;
+  function saveCurrentScroll() {
+    try { scrollPositions.set(routeIdKey(state.baseRoute), window.scrollY || 0); } catch {}
+  }
+  function scheduleScrollSave() {
+    if (scrollSaveTimer) return;
+    scrollSaveTimer = setTimeout(() => {
+      scrollSaveTimer = null;
+      if (!state.player.active) saveCurrentScroll();
+    }, 140);
+  }
+  function restoreScrollForRoute(route) {
+    const key = routeIdKey(route);
+    if (!scrollPositions.has(key)) return false;
+    const y = scrollPositions.get(key) || 0;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => window.scrollTo({ top: y, behavior: "auto" }));
+    });
+    return true;
+  }
+  function syncBaseRouteUrl(route, replace = true) {
+    if (route) state.baseRoute = route;
+    const hs = history.state || {};
+    const next = Object.assign({}, hs, { base: state.baseRoute });
+    if (replace) history.replaceState(next, "", buildRouteUrl(state.baseRoute));
+  }
+  function syncOverlayHistory(overlay) {
+    const hs = history.state || { base: state.baseRoute };
+    const base = hs.base || state.baseRoute;
+    if (!overlay) return;
+    if (hs.detailId || hs.overlay) {
+      history.replaceState({ base, overlay }, "", buildRouteUrl(base));
+    } else {
+      history.pushState({ base, overlay }, "", location.pathname + location.search);
+    }
+  }
+
+  function abortSearchSuggestions() {
+    if (state.suggestTimer) { clearTimeout(state.suggestTimer); state.suggestTimer = null; }
+    if (state.suggestAbort) { try { state.suggestAbort.abort(); } catch {} state.suggestAbort = null; }
+  }
+  function abortSearchRequest() {
+    if (state.searchAbort) { try { state.searchAbort.abort(); } catch {} state.searchAbort = null; }
+  }
+
+  async function applyBaseRoute(route, opts = {}) {
+    const target = { view: route.view || "home", params: route.params || {} };
+    const prevView = state.baseRoute && state.baseRoute.view;
+    abortSearchSuggestions();
+    abortSearchRequest();
+    state.baseRoute = target;
+    state.view = target.view;
+    if (prevView === "search" && target.view !== "search" && searchInput) {
+      searchInput.value = "";
+      syncSearchClearBtn();
+    }
+    state.filters = { genre: "all", year: "all", sort: "relevance" };
+    state.activeCategory = "all";
+    if (searchPopover) searchPopover.classList.add("hidden");
+    const labels = { home: "Inicio", movies: "Películas", series: "Series", anime: "Anime", kids: "Infantil", explore: "Explorar", mylist: "Mi Lista", catalogs: "Plataformas", search: "Búsqueda" };
+    setActiveNav(target.view === "search" ? "" : target.view);
+    if (target.view === "catalogs") {
+      const id = target.params.catalogId || state.catalog.id || "netflix";
+      const type = target.params.catalogType || state.catalog.type || "movie";
+      state.catalog.sort = (target.params.sort === "rating" || target.params.sort === "available_first") ? target.params.sort : "available_first";
+      state.catalog.availFilter = target.params.avail === "all" ? "all" : "available";
+      await loadCatalogsView(id, type, { fromRoute: true });
+    } else if (target.view === "explore") {
+      state.exploreKey = target.params.exploreKey || "a";
+      loadExploreView(state.exploreKey, { fromRoute: true });
+    } else if (target.view === "mylist") {
+      loadMyListView({ fromRoute: true });
+    } else if (target.view === "search") {
+      state.searchFilter = target.params.type || "all";
+      if (target.params.q) {
+        if (searchInput) searchInput.value = target.params.q;
+        syncSearchClearBtn();
+        await runSearch(target.params.q, 1, true, { fromRoute: true });
+      } else {
+        state.baseRoute = { view: "home", params: {} };
+        history.replaceState({ base: state.baseRoute }, "", "/");
+        await applyBaseRoute(state.baseRoute, opts);
+        return;
+      }
+    } else {
+      await loadRootView(target.view, { fromRoute: true });
+    }
+    updateResumeStripForView(target.view);
+    if (opts.restoreScroll !== false) {
+      if (!restoreScrollForRoute(target)) window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }
+
+  function navigateRoute(route, opts = {}) {
+    const normalized = { view: (route && route.view) || "home", params: (route && route.params) || {} };
+    const curHs = history.state || {};
+    const replacing = opts.replace === true || !!state.openDetailId || state.player.active || !castModal.classList.contains("hidden") || !!curHs.detailId || !!curHs.overlay;
+    if (state.openDetailId) closeDetail({ history: false, restoreFocus: false });
+    if (state.player.active) closePlayer({ history: false, restoreFocus: false });
+    if (!castModal.classList.contains("hidden")) closeCastModal({ history: false, restoreFocus: false });
+    if (opts.rememberScroll !== false) saveCurrentScroll();
+    state.baseRoute = normalized;
+    const hs = { base: normalized };
+    if (replacing) history.replaceState(hs, "", buildRouteUrl(normalized));
+    else history.pushState(hs, "", buildRouteUrl(normalized));
+    applyBaseRoute(normalized, { restoreScroll: opts.restoreScroll });
+  }
+
   function navigateToView(v) {
-    window.scrollTo({ top: 0, behavior: "smooth" });
-    if (v === "catalogs") loadCatalogsView();
-    else if (v === "explore") loadExploreView();
-    else if (v === "mylist") loadMyListView();
-    else loadRootView(v);
+    navigateRoute({ view: v, params: {} });
   }
 
   // Material Ripple micro-interaction
@@ -472,12 +966,13 @@
     const y = window.scrollY || 0;
     if (topbarEl) topbarEl.classList.toggle("scrolled", y > 10);
     if (scrollTopBtn) scrollTopBtn.classList.toggle("hidden", y < 520);
+    scheduleScrollSave();
   }, { passive: true });
   if (scrollTopBtn) {
     scrollTopBtn.onclick = () => window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  // Recent searches popover
+  // Recent searches + live search suggestions popover
   function getRecentSearches() { return loadJson(LS_RECENT_SEARCH, []); }
   function pushRecentSearch(q) {
     const clean = String(q || "").trim();
@@ -485,10 +980,10 @@
     const list = [clean, ...getRecentSearches().filter((x) => x.toLowerCase() !== clean.toLowerCase())].slice(0, 8);
     saveJson(LS_RECENT_SEARCH, list);
   }
-  function renderSearchPopover() {
+  function renderRecentSearchesPopover() {
     if (!searchPopover) return;
     const recents = getRecentSearches();
-    if (!recents.length || (searchInput && searchInput.value.trim().length > 0)) {
+    if (!recents.length) {
       searchPopover.classList.add("hidden");
       return;
     }
@@ -515,9 +1010,102 @@
         if (searchInput) searchInput.value = q;
         syncSearchClearBtn();
         searchPopover.classList.add("hidden");
-        runSearch(q, 1, true);
+        navigateRoute({ view: "search", params: { q } });
       };
     });
+  }
+  function renderSearchPopoverMessage(head, message) {
+    if (!searchPopover) return;
+    searchPopover.innerHTML = `
+      <div class="search-pop-head"><span>${esc(head)}</span></div>
+      <div style="padding:10px 4px;color:var(--md-on-surface-variant);font-size:0.84rem;">${esc(message)}</div>
+    `;
+    searchPopover.classList.remove("hidden");
+  }
+  function renderSearchLiveResults(q, items) {
+    if (!searchPopover) return;
+    if (!items.length) {
+      renderSearchPopoverMessage(`Coincidencias para "${q}"`, "No se encontraron títulos. Probá con otro nombre.");
+      return;
+    }
+    searchPopover.innerHTML = `
+      <div class="search-pop-head">
+        <span>Coincidencias para "${esc(q)}"</span>
+        <button type="button" class="search-pop-clear" id="search-view-all-btn"><span class="ms" style="font-size:15px;vertical-align:middle;">search</span> Ver todos</button>
+      </div>
+      <div class="search-live-list" id="search-live-list" role="listbox" aria-label="Sugerencias de búsqueda"></div>
+      <button type="button" class="search-live-more" id="search-live-more-btn"><span class="ms" style="font-size:16px;">arrow_forward</span> Ver todos los resultados</button>
+    `;
+    searchPopover.classList.remove("hidden");
+    const listEl = $("search-live-list");
+    items.slice(0, 8).forEach((it) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "search-live-item";
+      btn.setAttribute("role", "option");
+      const candidates = buildImageCandidates([it.poster, it.backdrop], it.id);
+      const poster = candidates[0] ? `<img class="search-live-thumb" loading="lazy" referrerpolicy="no-referrer" src="${esc(candidates[0])}" alt="">` : '<span class="search-live-thumb-fallback"><span class="ms">movie</span></span>';
+      const meta = [it.year && it.year !== "—" ? it.year : "", isSeriesItem(it) ? "Serie" : "Película", it.score && it.score !== "—" ? "★ " + it.score : ""].filter(Boolean).join(" · ");
+      btn.innerHTML = `${poster}<span class="search-live-text"><span class="search-live-title">${esc(it.title)}</span><span class="search-live-meta">${esc(meta)}</span></span><span class="ms" style="font-size:18px;color:var(--md-on-surface-muted);">chevron_right</span>`;
+      btn.onclick = () => {
+        abortSearchSuggestions();
+        searchPopover.classList.add("hidden");
+        openDetail(it);
+      };
+      listEl.appendChild(btn);
+    });
+    const goAll = () => {
+      abortSearchSuggestions();
+      searchPopover.classList.add("hidden");
+      if (searchInput) searchInput.value = q;
+      syncSearchClearBtn();
+      navigateRoute({ view: "search", params: { q } });
+    };
+    const viewAllBtn = $("search-view-all-btn");
+    if (viewAllBtn) viewAllBtn.onclick = goAll;
+    const moreBtn = $("search-live-more-btn");
+    if (moreBtn) moreBtn.onclick = goAll;
+  }
+  async function fetchSearchSuggestions(q) {
+    state.suggestTimer = null;
+    if (state.suggestAbort) { try { state.suggestAbort.abort(); } catch {} }
+    const ctrl = new AbortController();
+    state.suggestAbort = ctrl;
+    try {
+      const data = await api("search", { value: q, pageNum: 1 }, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || state.suggestAbort !== ctrl) return;
+      if (!searchInput || searchInput.value.trim() !== q) return;
+      const items = cleanNativeItems(data && data.items);
+      renderSearchLiveResults(q, items);
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (state.suggestAbort !== ctrl) return;
+      if (searchInput && searchInput.value.trim() === q) {
+        renderSearchPopoverMessage(`Coincidencias para "${q}"`, "No se pudo buscar en este momento.");
+      }
+    } finally {
+      if (state.suggestAbort === ctrl) state.suggestAbort = null;
+    }
+  }
+  function scheduleSearchSuggestions() {
+    const q = searchInput ? searchInput.value.trim() : "";
+    abortSearchSuggestions();
+    if (!q) {
+      renderRecentSearchesPopover();
+      return;
+    }
+    if (q.length < 2) {
+      renderSearchPopoverMessage("Búsqueda", "Escribí al menos 2 letras para ver coincidencias en vivo.");
+      return;
+    }
+    renderSearchPopoverMessage(`Coincidencias para "${q}"`, "Buscando...");
+    state.suggestTimer = setTimeout(() => fetchSearchSuggestions(q), 280);
+  }
+  function renderSearchPopover() {
+    if (!searchPopover) return;
+    const q = searchInput ? searchInput.value.trim() : "";
+    if (!q) renderRecentSearchesPopover();
+    else scheduleSearchSuggestions();
   }
   function syncSearchClearBtn() {
     if (searchClearBtn && searchInput) {
@@ -528,20 +1116,28 @@
     searchInput.addEventListener("focus", renderSearchPopover);
     searchInput.addEventListener("input", () => {
       syncSearchClearBtn();
-      renderSearchPopover();
+      scheduleSearchSuggestions();
+    });
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        searchPopover.classList.add("hidden");
+        abortSearchSuggestions();
+      }
     });
   }
   if (searchClearBtn) {
     searchClearBtn.onclick = () => {
       searchInput.value = "";
       syncSearchClearBtn();
+      abortSearchSuggestions();
       searchInput.focus();
-      renderSearchPopover();
+      renderRecentSearchesPopover();
     };
   }
   document.addEventListener("click", (e) => {
     if (searchPopover && !e.target.closest("#search-wrap")) {
       searchPopover.classList.add("hidden");
+      abortSearchSuggestions();
     }
   });
 
@@ -685,7 +1281,23 @@
   }
 
   function openStremioPreviewModal(entry) {
+    const previewId = entry.imdbId || entry.name || "";
+    state.openDetailId = previewId;
+    saveCurrentScroll();
+    const hs = history.state || { base: state.baseRoute };
+    if (previewId && hs.detailId !== previewId) {
+      const nextState = { base: hs.base || state.baseRoute, detailId: previewId };
+      const url = "/title/" + encodeURIComponent(previewId);
+      if (hs.detailId) {
+        if (hs.detailPushed) nextState.detailPushed = true;
+        history.replaceState(nextState, "", url);
+      } else {
+        nextState.detailPushed = true;
+        history.pushState(nextState, "", url);
+      }
+    }
     detailModal.classList.remove("hidden");
+    activateFocusTrap("detail", detailModal, $("detail-close"));
     const bg = healClientImageUrl(entry.background) || healClientImageUrl(entry.poster) || "";
     const posterSrc = buildImageCandidates([entry.poster, entry.background], entry.imdbId)[0] || "";
     const genres = Array.isArray(entry.genres) ? entry.genres.join(" · ") : "";
@@ -720,9 +1332,10 @@
       </div>
     `;
     $("stremio-manual-search").onclick = () => {
-      closeDetail();
+      closeDetail({ history: false, restoreFocus: false });
       $("search-input").value = entry.name;
-      runSearch(entry.name, 1, true);
+      syncSearchClearBtn();
+      navigateRoute({ view: "search", params: { q: entry.name } }, { replace: true });
     };
   }
 
@@ -863,7 +1476,7 @@
       tile.className = "platform-tile" + (c.id === "appletv" || c.id === "peacock" || c.id === "imdb" ? " light-badge" : "");
       tile.style.setProperty("--tile-accent", c.accent);
       tile.innerHTML = `<span class="platform-badge">${esc(c.badge)}</span><span class="platform-tile-name">${esc(c.name)}</span>`;
-      tile.onclick = () => loadCatalogsView(c.id, "movie");
+      tile.onclick = () => navigateRoute({ view: "catalogs", params: { catalogId: c.id, catalogType: "movie" } });
       wrap.appendChild(tile);
     });
     platformStripEl.classList.remove("hidden");
@@ -894,6 +1507,120 @@
     return renderCarouselRow("Seguir viendo", list.map((p) => p.item), progMap);
   }
 
+  function cleanEpisodeTitle(ep, fallbackIdx) {
+    const num = (ep && ep.number) || (fallbackIdx + 1);
+    return String((ep && ep.title) || `Episodio ${num}`).replace(/^.*_[0-9]+$/, `Episodio ${num}`);
+  }
+
+  async function playNextFromResume(item, nextEpId) {
+    try {
+      const det = await fetchDetailCached(item.id);
+      const eps = (det && det.episodes) || [];
+      const seasons = cleanSeasonsList(det && det.seasons);
+      const idx = eps.findIndex((e) => e.id === nextEpId);
+      if (idx >= 0) {
+        startEpisodePlayback(mergeDefinedDetail(item, (det && det.item) || {}), eps, idx, 0, seasons);
+      } else {
+        quickPlayItem(item);
+      }
+    } catch {
+      quickPlayItem(item);
+    }
+  }
+
+  function renderResumeStrip() {
+    if (!resumeStripEl) return;
+    const progMap = getProgressMap();
+    const list = Object.values(progMap)
+      .filter((p) => p && p.item && p.item.id && p.position > 10 && (!p.duration || p.position / p.duration < 0.97))
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      .slice(0, 10);
+    if (!list.length) {
+      resumeStripEl.innerHTML = "";
+      resumeStripEl.classList.add("hidden");
+      return;
+    }
+    const upcomingCount = list.filter((p) => p.nextEp && p.nextEp.id).length;
+    resumeStripEl.innerHTML = `
+      <div class="resume-head">
+        <div class="resume-head-title"><span class="ms" aria-hidden="true">play_circle</span>Continuar viendo${upcomingCount ? " y próximos episodios" : ""}</div>
+        <span class="md-section-label">${list.length} en curso</span>
+      </div>
+      <div class="resume-rail" id="resume-rail"></div>
+    `;
+    const rail = $("resume-rail");
+    list.forEach((p) => {
+      const item = p.item;
+      const card = document.createElement("article");
+      card.className = "resume-card";
+      const poster = buildImageCandidates([item.poster, item.backdrop, item.landscape], item.id)[0] || "";
+      const pct = p.duration > 60 ? Math.min(100, Math.round((p.position / p.duration) * 100)) : 0;
+      const subParts = [];
+      if (p.epLabel) subParts.push(p.epLabel);
+      if (item.year && item.year !== "—") subParts.push(item.year);
+      if (p.duration > 60) subParts.push(`${formatTime(p.position)} / ${formatTime(p.duration)}`);
+      const nextEp = p.nextEp && p.nextEp.id ? p.nextEp : null;
+      const nextLabel = nextEp ? `Próximo: ${nextEp.number ? "Ep " + nextEp.number : "siguiente episodio"}` : "";
+      card.innerHTML = `
+        ${poster ? `<img class="resume-poster" loading="lazy" referrerpolicy="no-referrer" src="${esc(poster)}" alt="">` : '<span class="resume-poster" aria-hidden="true"></span>'}
+        <div class="resume-info">
+          <div class="resume-title">${esc(item.title || "Sin título")}</div>
+          <div class="resume-sub">${esc(subParts.join(" · "))}</div>
+          ${nextEp ? `<span class="resume-upnext"><span class="ms">skip_next</span>${esc(nextLabel)}</span>` : ""}
+          <div class="resume-progress" aria-hidden="true"><i style="width:${pct}%"></i></div>
+          <div class="resume-actions">
+            <button type="button" class="md-filled-btn resume-play-btn"><span class="ms filled">play_arrow</span><span>${p.epLabel ? "Continuar" : "Seguir"}</span></button>
+            <button type="button" class="md-tonal-btn resume-cast-btn" title="Enviar a la última TV"><span class="ms">cast</span><span>TV</span></button>
+            ${nextEp ? '<button type="button" class="md-outlined-btn resume-next-btn"><span class="ms">skip_next</span><span>Siguiente ep.</span></button>' : ""}
+          </div>
+        </div>
+      `;
+      card.querySelector(".resume-play-btn").onclick = () => quickPlayItem(item);
+      card.querySelector(".resume-cast-btn").onclick = () => quickCastItem(item, { direct: true });
+      const nextBtn = card.querySelector(".resume-next-btn");
+      if (nextBtn) nextBtn.onclick = () => playNextFromResume(item, nextEp.id);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && e.target === card) quickPlayItem(item);
+      });
+      rail.appendChild(card);
+    });
+    resumeStripEl.classList.remove("hidden");
+  }
+
+  function updateResumeStripForView(view) {
+    if (!resumeStripEl) return;
+    if (view === "home" || view === "mylist") renderResumeStrip();
+    else {
+      resumeStripEl.innerHTML = "";
+      resumeStripEl.classList.add("hidden");
+    }
+  }
+  let resumeRefreshTimer = null;
+  function scheduleResumeStripRefresh() {
+    if (resumeRefreshTimer) return;
+    resumeRefreshTimer = setTimeout(() => {
+      resumeRefreshTimer = null;
+      if (state.view === "home" || state.view === "mylist") renderResumeStrip();
+    }, 250);
+  }
+
+  function renderRootFilteredContent(items) {
+    const filtered = applyItemFilters(items, state.filters);
+    const groups = groupItemsByRow(filtered);
+    if (state.activeCategory !== "all" && !groups.has(state.activeCategory)) state.activeCategory = "all";
+    const groupNames = Array.from(groups.keys());
+    renderCombinedFilterBar({
+      items,
+      onChange: () => { state.activeCategory = "all"; renderRootFilteredContent(items); },
+      categoryNames: groupNames,
+      activeCategory: state.activeCategory,
+      onCategorySelect: (cat) => { state.activeCategory = cat; renderRootFilteredContent(items); },
+    });
+    renderCategorizedContent(groups, filtered, state.activeCategory);
+    if (hasActiveFilters()) setStatusBar(`Mostrando ${filtered.length} de ${items.length} títulos`);
+    else setStatusBar("");
+  }
+
   function groupItemsByRow(items) {
     const groups = new Map();
     items.forEach((it) => {
@@ -910,14 +1637,17 @@
     catalogBarEl.classList.add("hidden");
     exploreBarEl.classList.add("hidden");
     filterBarEl.classList.add("hidden");
+    filterBarEl.classList.remove("has-controls");
+    filterBarEl.innerHTML = "";
     loadMoreWrapEl.classList.add("hidden");
   }
 
-  async function loadRootView(view) {
+  async function loadRootView(view, opts = {}) {
     state.view = view;
     state.activeCategory = "all";
     setActiveNav(view);
     resetSectionBars();
+    updateResumeStripForView(view);
 
     const alreadyCached = view === "home"
       ? !!(state.homeCache.featured && state.homeCache.movies && state.homeCache.series)
@@ -942,8 +1672,6 @@
         renderHomePlatformStrip();
 
         contentRootEl.innerHTML = "";
-        const cw = renderContinueWatchingRow();
-        if (cw) contentRootEl.appendChild(cw);
 
         const sections = [
           ["Novedades", featured.slice(0, 28)],
@@ -968,14 +1696,7 @@
       const labels = { movies: "Películas", series: "Series", anime: "Anime", kids: "Infantil" };
       renderHeroSlides(heroPool.length ? heroPool : items, labels[view] || view);
 
-      const groups = groupItemsByRow(items);
-      const groupNames = Array.from(groups.keys());
-      renderCategoryFilterBar(groupNames, (cat) => {
-        state.activeCategory = cat;
-        renderCategorizedContent(groups, items, cat);
-      });
-      renderCategorizedContent(groups, items, "all");
-      setStatusBar("");
+      renderRootFilteredContent(items);
     } catch (e) {
       contentRootEl.innerHTML = `<div class="empty-state">Error cargando catálogo: ${esc(e.message)}</div>`;
       setStatusBar("No se pudo cargar el catálogo.");
@@ -991,7 +1712,18 @@
     return state.catalogCache[getCatalogCacheKey()] || null;
   }
 
-  async function loadCatalogsView(catId, type) {
+  function buildCatalogRoute() {
+    const p = { catalogId: state.catalog.id, catalogType: state.catalog.type };
+    if (state.catalog.sort === "rating") p.sort = "rating";
+    if (state.catalog.availFilter === "all") p.avail = "all";
+    return { view: "catalogs", params: p };
+  }
+  function updateCatalogRoute() {
+    state.baseRoute = buildCatalogRoute();
+    syncBaseRouteUrl(state.baseRoute);
+  }
+
+  async function loadCatalogsView(catId, type, opts = {}) {
     state.view = "catalogs";
     setActiveNav("catalogs");
     resetSectionBars();
@@ -1000,6 +1732,7 @@
     const cats = await ensureCatalogsMeta();
     if (catId) state.catalog.id = catId;
     if (type) state.catalog.type = type;
+    if (!opts.fromRoute) updateCatalogRoute();
 
     renderCatalogControlBar(cats);
     openCatalogOrUseCache(false);
@@ -1009,8 +1742,11 @@
     const entry = getActiveCatalogEntry();
     if (!forceRefresh && entry && entry.items.length > 0) {
       // Cero recarga: mostrar al instante desde caché en memoria
-      state.catalog.sort = entry.sort || state.catalog.sort;
-      state.catalog.availFilter = entry.availFilter || state.catalog.availFilter;
+      if (entry.sort !== state.catalog.sort) {
+        entry.sort = state.catalog.sort;
+        sortCatalogItems(entry.items, entry.sort);
+      }
+      entry.availFilter = state.catalog.availFilter;
       syncCatalogControlChips();
       renderCatalogGrid();
       loadMoreWrapEl.classList.toggle("hidden", !entry.hasMore);
@@ -1084,6 +1820,9 @@
     catalogBarEl.querySelectorAll(".md-platform-chip").forEach((btn) => {
       btn.onclick = () => {
         state.catalog.id = btn.dataset.cat;
+        state.filters = { genre: "all", year: "all", sort: "relevance" };
+        state.activeCategory = "all";
+        updateCatalogRoute();
         syncCatalogControlChips();
         openCatalogOrUseCache(false);
       };
@@ -1092,6 +1831,9 @@
     catalogBarEl.querySelectorAll("#cat-type-toggle button").forEach((btn) => {
       btn.onclick = () => {
         state.catalog.type = btn.dataset.type;
+        state.filters = { genre: "all", year: "all", sort: "relevance" };
+        state.activeCategory = "all";
+        updateCatalogRoute();
         syncCatalogControlChips();
         openCatalogOrUseCache(false);
       };
@@ -1106,6 +1848,7 @@
       state.catalog.availFilter = state.catalog.availFilter === "available" ? "all" : "available";
       const entry = getActiveCatalogEntry();
       if (entry) entry.availFilter = state.catalog.availFilter;
+      updateCatalogRoute();
       syncCatalogControlChips();
       renderCatalogGrid();
     };
@@ -1117,6 +1860,7 @@
         entry.sort = state.catalog.sort;
         sortCatalogItems(entry.items, entry.sort);
       }
+      updateCatalogRoute();
       syncCatalogControlChips();
       renderCatalogGrid();
     };
@@ -1203,17 +1947,28 @@
     let filtered = state.catalog.availFilter === "available"
       ? (availList.length ? availList : all)
       : all;
+    filtered = applyItemFilters(filtered, state.filters);
+
+    if (all.length) {
+      renderCombinedFilterBar({
+        items: all,
+        onChange: renderCatalogGrid,
+      });
+    } else {
+      filterBarEl.classList.add("hidden");
+      filterBarEl.innerHTML = "";
+    }
 
     contentRootEl.innerHTML = "";
     if (!filtered.length) {
-      contentRootEl.innerHTML = '<div class="empty-state">No hay títulos en este lote. Probá cargar más o actualizar.</div>';
+      contentRootEl.innerHTML = '<div class="empty-state">No hay títulos con estos filtros en el lote actual. Probá cargar más o actualizar.</div>';
     } else {
       const grid = document.createElement("div");
       grid.className = "grid";
       filtered.forEach((it) => grid.appendChild(makeStremioCatalogCard(it)));
       contentRootEl.appendChild(grid);
     }
-    setStatusBar("");
+    setStatusBar(all.length ? `Mostrando ${filtered.length} de ${all.length} títulos cargados` : "");
   }
 
   function renderCategoryFilterBar(names, onSelect) {
@@ -1260,7 +2015,7 @@
   const EXPLORE_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".split("");
   const EXPLORE_TOPICS = ["2026", "2025", "2024", "Marvel", "Disney", "Netflix", "HBO", "Anime", "Terror", "Acción", "Comedia", "Drama"];
 
-  function loadExploreView(initialKey) {
+  function loadExploreView(initialKey, opts = {}) {
     state.view = "explore";
     setActiveNav("explore");
     resetSectionBars();
@@ -1276,7 +2031,7 @@
       const b = document.createElement("button");
       b.className = "md-filter-chip letter-chip" + (state.exploreKey.toUpperCase() === ch ? " active" : "");
       b.textContent = ch;
-      b.onclick = () => fetchExplore(ch.toLowerCase(), 1, true);
+      b.onclick = () => navigateRoute({ view: "explore", params: { exploreKey: ch.toLowerCase() } });
       row1.appendChild(b);
     });
 
@@ -1287,7 +2042,7 @@
       const b = document.createElement("button");
       b.className = "md-filter-chip" + (state.exploreKey.toLowerCase() === topic.toLowerCase() ? " active" : "");
       b.textContent = topic;
-      b.onclick = () => fetchExplore(topic, 1, true);
+      b.onclick = () => navigateRoute({ view: "explore", params: { exploreKey: topic } });
       row2.appendChild(b);
     });
 
@@ -1295,29 +2050,14 @@
     exploreBarEl.appendChild(row2);
     exploreBarEl.classList.remove("hidden");
 
-    renderTypeFilterBar((f) => { state.exploreFilter = f; renderExploreGrid(); });
     fetchExplore(state.exploreKey, 1, true);
-  }
-
-  function renderTypeFilterBar(onChange) {
-    filterBarEl.innerHTML = "";
-    [["all", "Todos"], ["movie", "Solo Películas"], ["serie", "Solo Series"]].forEach(([val, label], idx) => {
-      const b = document.createElement("button");
-      b.className = "md-filter-chip" + (idx === 0 ? " active" : "");
-      b.textContent = label;
-      b.onclick = () => {
-        filterBarEl.querySelectorAll(".md-filter-chip").forEach((c) => c.classList.remove("active"));
-        b.classList.add("active");
-        onChange(val);
-      };
-      filterBarEl.appendChild(b);
-    });
-    filterBarEl.classList.remove("hidden");
   }
 
   async function fetchExplore(key, page, reset) {
     state.exploreKey = key;
     state.explorePage = page;
+    state.exploreToken = (state.exploreToken || 0) + 1;
+    const token = state.exploreToken;
     exploreBarEl.querySelectorAll(".md-filter-chip").forEach((c) => {
       c.classList.toggle("active", c.textContent.toLowerCase() === String(key).toLowerCase());
     });
@@ -1332,6 +2072,7 @@
     }
     try {
       const data = await api("search", { value: key, pageNum: page });
+      if (token !== state.exploreToken || state.view !== "explore") return;
       const batch = cleanNativeItems(data && data.items);
       const seen = new Set(state.exploreItems.map((x) => x.id));
       batch.forEach((it) => { if (!seen.has(it.id)) { seen.add(it.id); state.exploreItems.push(it); } });
@@ -1340,19 +2081,41 @@
       const hasMore = batch.length >= 40 || state.exploreItems.length < state.exploreTotal;
       loadMoreWrapEl.classList.toggle("hidden", !hasMore || !batch.length);
     } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (token !== state.exploreToken) return;
+      if (reset || !state.exploreItems.length) {
+        contentRootEl.innerHTML = `<div class="empty-state">No se pudo explorar "${esc(key)}": ${esc(e.message)}</div>`;
+        filterBarEl.classList.add("hidden");
+        filterBarEl.innerHTML = "";
+        loadMoreWrapEl.classList.add("hidden");
+      }
       setStatusBar("Error al explorar: " + e.message);
     } finally {
-      loadMoreBtn.disabled = false;
-      loadMoreBtn.querySelector("span:last-child").textContent = "Cargar más títulos";
+      if (token === state.exploreToken) {
+        loadMoreBtn.disabled = false;
+        loadMoreBtn.querySelector("span:last-child").textContent = "Cargar más títulos";
+      }
     }
   }
 
   function renderExploreGrid() {
-    const filtered = applyTypeFilter(state.exploreItems, state.exploreFilter);
+    let filtered = applyItemFilters(applyTypeFilter(state.exploreItems, state.exploreFilter), state.filters);
+    if (state.exploreItems.length) {
+      renderCombinedFilterBar({
+        items: state.exploreItems,
+        onChange: renderExploreGrid,
+        typeOptions: [["all", "Todos"], ["movie", "Películas"], ["serie", "Series"]],
+        typeValue: state.exploreFilter,
+        onTypeChange: (f) => { state.exploreFilter = f; renderExploreGrid(); },
+      });
+    } else {
+      filterBarEl.classList.add("hidden");
+      filterBarEl.innerHTML = "";
+    }
     contentRootEl.innerHTML = "";
     if (!filtered.length) contentRootEl.innerHTML = '<div class="empty-state">No hay títulos con este filtro.</div>';
     else contentRootEl.appendChild(renderGrid(filtered, getProgressMap()));
-    setStatusBar("");
+    setStatusBar(hasActiveFilters() ? `Mostrando ${filtered.length} de ${state.exploreItems.length} títulos` : "");
   }
 
   function applyTypeFilter(items, filter) {
@@ -1361,12 +2124,18 @@
     return items;
   }
 
-  async function runSearch(query, page = 1, reset = true) {
+  async function runSearch(query, page = 1, reset = true, opts = {}) {
     const q = String(query || "").trim();
     if (!q) return;
+    state.searchToken = (state.searchToken || 0) + 1;
+    const token = state.searchToken;
+    abortSearchRequest();
+    const ctrl = new AbortController();
+    state.searchAbort = ctrl;
     if (reset) {
       pushRecentSearch(q);
       if (searchPopover) searchPopover.classList.add("hidden");
+      if (searchInput && searchInput.value.trim() !== q) searchInput.value = q;
       syncSearchClearBtn();
     }
     state.view = "search";
@@ -1378,10 +2147,8 @@
 
     if (reset) {
       state.searchItems = [];
-      state.searchFilter = "all";
       contentRootEl.innerHTML = "";
       contentRootEl.appendChild(renderSkeletonGrid(10));
-      renderTypeFilterBar((f) => { state.searchFilter = f; renderSearchGrid(); });
       setStatusBar(`Buscando "${q}"...`);
     } else {
       loadMoreBtn.disabled = true;
@@ -1389,7 +2156,8 @@
     }
 
     try {
-      const data = await api("search", { value: q, pageNum: page });
+      const data = await api("search", { value: q, pageNum: page }, { signal: ctrl.signal });
+      if (token !== state.searchToken || state.view !== "search") return;
       const batch = cleanNativeItems(data && data.items);
       const seen = new Set(state.searchItems.map((x) => x.id));
       batch.forEach((it) => { if (!seen.has(it.id)) { seen.add(it.id); state.searchItems.push(it); } });
@@ -1398,32 +2166,63 @@
       const hasMore = batch.length >= 40 && state.searchItems.length < state.searchTotal;
       loadMoreWrapEl.classList.toggle("hidden", !hasMore);
     } catch (e) {
+      if (e && e.name === "AbortError") return;
+      if (token !== state.searchToken) return;
+      if (reset || !state.searchItems.length) {
+        contentRootEl.innerHTML = `<div class="empty-state">No se pudo completar la búsqueda: ${esc(e.message)}</div>`;
+        filterBarEl.classList.add("hidden");
+        filterBarEl.innerHTML = "";
+        loadMoreWrapEl.classList.add("hidden");
+      }
       setStatusBar("Error buscando: " + e.message);
     } finally {
-      loadMoreBtn.disabled = false;
-      loadMoreBtn.querySelector("span:last-child").textContent = "Cargar más resultados";
+      if (state.searchAbort === ctrl) state.searchAbort = null;
+      if (token === state.searchToken) {
+        loadMoreBtn.disabled = false;
+        loadMoreBtn.querySelector("span:last-child").textContent = "Cargar más resultados";
+      }
     }
   }
 
   function renderSearchGrid() {
-    const filtered = applyTypeFilter(state.searchItems, state.searchFilter);
+    const filtered = applyItemFilters(applyTypeFilter(state.searchItems, state.searchFilter), state.filters);
+    if (state.searchItems.length) {
+      renderCombinedFilterBar({
+        items: state.searchItems,
+        onChange: renderSearchGrid,
+        typeOptions: [["all", "Todos"], ["movie", "Películas"], ["serie", "Series"]],
+        typeValue: state.searchFilter,
+        onTypeChange: (f) => {
+          state.searchFilter = f;
+          const params = { q: state.searchQuery };
+          if (f && f !== "all") params.type = f;
+          state.baseRoute = { view: "search", params };
+          syncBaseRouteUrl(state.baseRoute);
+          renderSearchGrid();
+        },
+      });
+    } else {
+      filterBarEl.classList.add("hidden");
+      filterBarEl.innerHTML = "";
+    }
     contentRootEl.innerHTML = "";
     if (!filtered.length) contentRootEl.innerHTML = `<div class="empty-state">No se encontraron resultados para "${esc(state.searchQuery)}".</div>`;
     else contentRootEl.appendChild(renderGrid(filtered, getProgressMap()));
     setStatusBar(`Resultados para "${state.searchQuery}" (${filtered.length})`);
   }
 
-  function loadMyListView() {
+  function loadMyListView(opts = {}) {
     state.view = "mylist";
     setActiveNav("mylist");
     resetSectionBars();
     heroEl.classList.add("hidden");
     contentRootEl.innerHTML = "";
 
-    const cw = renderContinueWatchingRow();
-    if (cw) contentRootEl.appendChild(cw);
-
     const list = getMyList();
+    const filtered = applyItemFilters(list, state.filters);
+    if (list.length) {
+      renderCombinedFilterBar({ items: list, onChange: () => loadMyListView(opts) });
+    }
     setStatusBar("");
     if (!list.length) {
       const empty = document.createElement("div");
@@ -1436,11 +2235,30 @@
       h.style.marginBottom = "14px";
       h.textContent = "Guardados en Mi Lista";
       contentRootEl.appendChild(h);
-      contentRootEl.appendChild(renderGrid(list, getProgressMap()));
+      if (!filtered.length) {
+        const none = document.createElement("div");
+        none.className = "empty-state";
+        none.textContent = "Ningún título guardado coincide con estos filtros.";
+        contentRootEl.appendChild(none);
+      } else {
+        contentRootEl.appendChild(renderGrid(filtered, getProgressMap()));
+      }
     }
   }
 
   // ==================== MODAL DE DETALLES (CON CACHÉ) ====================
+  function mergeDefinedDetail(base, patch) {
+    const out = Object.assign({}, base || {});
+    if (!patch || typeof patch !== "object") return out;
+    Object.keys(patch).forEach((key) => {
+      const val = patch[key];
+      if (val === undefined || val === null || val === "") return;
+      if (Array.isArray(val) && val.length === 0) return;
+      out[key] = val;
+    });
+    return out;
+  }
+
   async function fetchDetailCached(contentId) {
     if (state.detailCache[contentId]) return state.detailCache[contentId];
     const det = await api("detail", { contentId });
@@ -1448,17 +2266,69 @@
     return det;
   }
 
-  async function openDetail(baseItem) {
-    detailModal.classList.remove("hidden");
-    if (state.detailCache[baseItem.id]) {
-      return renderDetailModal(baseItem, state.detailCache[baseItem.id]);
+  async function openDetail(baseItem, opts = {}) {
+    if (!baseItem || !baseItem.id) return;
+    let item = Object.assign({}, baseItem);
+    if (state.detailCache[item.id] && state.detailCache[item.id].item) {
+      item = mergeDefinedDetail(item, state.detailCache[item.id].item);
     }
-    detailBody.innerHTML = `<div style="padding:56px;text-align:center;color:var(--md-on-surface-variant);"><div class="md-spinner" style="margin:0 auto 14px;"></div>Cargando ficha de ${esc(baseItem.title)}...</div>`;
+    state.openDetailId = item.id;
+    saveCurrentScroll();
+    if (opts.history !== false) {
+      const hs = history.state || { base: state.baseRoute };
+      const nextState = { base: hs.base || state.baseRoute, detailId: item.id };
+      const url = "/title/" + encodeURIComponent(item.id);
+      if (opts.replaceHistory || hs.detailId) {
+        if (hs.detailPushed) nextState.detailPushed = true;
+        history.replaceState(nextState, "", url);
+      } else {
+        nextState.detailPushed = true;
+        history.pushState(nextState, "", url);
+      }
+    }
+    detailModal.classList.remove("hidden");
+    activateFocusTrap("detail", detailModal, $("detail-close"));
+    if (state.detailCache[item.id]) {
+      return renderDetailModal(item, state.detailCache[item.id]);
+    }
+    detailBody.innerHTML = `<div style="padding:56px;text-align:center;color:var(--md-on-surface-variant);"><div class="md-spinner" style="margin:0 auto 14px;"></div>Cargando ficha de ${esc(item.title || "título")}...</div>`;
     try {
-      const det = await fetchDetailCached(baseItem.id);
-      renderDetailModal(baseItem, det);
+      const det = await fetchDetailCached(item.id);
+      if (state.openDetailId !== item.id || detailModal.classList.contains("hidden")) return;
+      renderDetailModal(item, det);
+      const cacheItem = (det && det.item) || {};
+      if (!opts.history && false) {}
     } catch (e) {
-      renderDetailModal(baseItem, { item: baseItem, episodes: [], seasons: [] });
+      if (state.openDetailId === item.id) renderDetailModal(item, { item, episodes: [], seasons: [] });
+    }
+  }
+
+  async function openDetailById(id, opts = {}) {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) return;
+    const cached = state.detailCache[cleanId];
+    if (cached && cached.item) {
+      return openDetail(cached.item, opts);
+    }
+    if (detailModal.classList.contains("hidden")) {
+      detailModal.classList.remove("hidden");
+      activateFocusTrap("detail", detailModal, $("detail-close"));
+      detailBody.innerHTML = '<div style="padding:56px;text-align:center;color:var(--md-on-surface-variant);"><div class="md-spinner" style="margin:0 auto 14px;"></div>Cargando ficha...</div>';
+    }
+    state.openDetailId = cleanId;
+    if (opts.history !== false && !(history.state && history.state.detailId === cleanId)) {
+      const hs = history.state || { base: state.baseRoute };
+      history.replaceState({ base: hs.base || state.baseRoute, detailId: cleanId }, "", "/title/" + encodeURIComponent(cleanId));
+    }
+    try {
+      const det = await fetchDetailCached(cleanId);
+      if (state.openDetailId !== cleanId) return;
+      const baseItem = mergeDefinedDetail({ id: cleanId, title: "Detalles" }, (det && det.item) || {});
+      await openDetail(baseItem, Object.assign({}, opts, { history: false }));
+    } catch (e) {
+      if (state.openDetailId === cleanId) {
+        renderDetailModal({ id: cleanId, title: "No se pudo cargar la ficha" }, { item: { id: cleanId, title: "No se pudo cargar la ficha" }, episodes: [], seasons: [] });
+      }
     }
   }
 
@@ -1472,7 +2342,7 @@
   }
 
   function renderDetailModal(baseItem, det) {
-    const rich = Object.assign({}, baseItem, (det && det.item) || {});
+    const rich = mergeDefinedDetail(baseItem, (det && det.item) || {});
     const episodes = (det && det.episodes) || [];
     const seasons = cleanSeasonsList(det && det.seasons);
 
@@ -1524,7 +2394,7 @@
     };
 
     $("det-play").onclick = () => {
-      closeDetail();
+      closeDetail({ history: false, restoreFocus: false });
       if (serie && episodes.length) {
         let epIdx = 0;
         let startSec = 0;
@@ -1539,7 +2409,7 @@
     };
 
     $("det-cast").onclick = () => {
-      closeDetail();
+      closeDetail({ history: "replace", restoreFocus: false });
       if (serie && episodes.length) {
         let epIdx = 0;
         let startSec = 0;
@@ -1589,8 +2459,12 @@
             seasonsEl.querySelectorAll(".md-filter-chip").forEach((c) => c.classList.remove("active"));
             b.classList.add("active");
             epsEl.innerHTML = '<div style="color:var(--md-on-surface-variant);padding:10px;">Cargando temporada...</div>';
-            const sDet = await fetchDetailCached(s.id);
-            renderEpisodesList(epsEl, Object.assign({}, rich, (sDet && sDet.item) || { id: s.id }), (sDet && sDet.episodes) || [], seasons);
+            try {
+              const sDet = await fetchDetailCached(s.id);
+              renderEpisodesList(epsEl, Object.assign({}, rich, (sDet && sDet.item) || { id: s.id }), (sDet && sDet.episodes) || [], seasons);
+            } catch (e) {
+              epsEl.innerHTML = `<div style="color:var(--md-on-surface-variant);padding:10px;">No se pudo cargar la temporada: ${esc(e.message)}</div>`;
+            }
           };
           seasonsEl.appendChild(b);
         });
@@ -1621,7 +2495,7 @@
         ${ep.description ? `<span class="ep-desc">${esc(ep.description)}</span>` : ""}
       `;
       btn.onclick = () => {
-        closeDetail();
+        closeDetail({ history: false, restoreFocus: false });
         startEpisodePlayback(showItem, episodes, idx, isCurrentEp ? (prog.position || 0) : 0, seasons);
       };
       const castBtn = document.createElement("button");
@@ -1631,7 +2505,7 @@
       castBtn.innerHTML = '<span class="ms">cast</span><span>TV</span>';
       castBtn.onclick = (e) => {
         e.stopPropagation();
-        closeDetail();
+        closeDetail({ history: "replace", restoreFocus: false });
         requestCastPayload({
           contentId: ep.id,
           seriesId: showItem.id,
@@ -1652,12 +2526,36 @@
     });
   }
 
-  function closeDetail() { detailModal.classList.add("hidden"); }
+  function closeDetail(opts = {}) {
+    const wasOpen = !detailModal.classList.contains("hidden");
+    const historyMode = opts.history === undefined ? true : opts.history;
+    detailModal.classList.add("hidden");
+    deactivateFocusTrap("detail", opts.restoreFocus !== false);
+    state.openDetailId = "";
+    const hs = history.state || {};
+    if (historyMode === true && hs.detailId) {
+      if (hs.detailPushed) history.back();
+      else {
+        const base = hs.base || state.baseRoute;
+        history.replaceState({ base }, "", buildRouteUrl(base));
+      }
+    } else if (historyMode === "replace" && hs.detailId) {
+      const base = hs.base || state.baseRoute;
+      history.replaceState({ base }, "", buildRouteUrl(base));
+    }
+    if (wasOpen) scheduleResumeStripRefresh();
+  }
 
   async function quickPlayItem(item) {
     const prog = getItemProgress(item.id);
     if (isSeriesItem(item)) {
-      const det = await fetchDetailCached(item.id);
+      let det;
+      try {
+        det = await fetchDetailCached(item.id);
+      } catch (e) {
+        showToast("No se pudo iniciar la serie: " + (e.message || "error de red"));
+        return;
+      }
       const eps = (det && det.episodes) || [];
       const seasons = cleanSeasonsList(det && det.seasons);
       if (eps.length) {
@@ -1667,7 +2565,7 @@
           const found = eps.findIndex((e) => e.id === prog.epId);
           if (found >= 0) { epIdx = found; startSec = prog.position || 0; }
         }
-        return startEpisodePlayback(Object.assign({}, item, det.item || {}), eps, epIdx, startSec, seasons);
+        return startEpisodePlayback(mergeDefinedDetail(item, det.item || {}), eps, epIdx, startSec, seasons);
       }
     }
     startMoviePlayback(item, prog && prog.position > 20 ? prog.position : 0);
@@ -1698,7 +2596,139 @@
     playerErrorEl.classList.remove("hidden");
   }
 
+  // ==================== WAKE LOCK, AUTONEXT, GESTOS Y PIP ====================
+  function clampVolume(v) {
+    const n = Number(v);
+    return isFinite(n) ? Math.max(0, Math.min(1, n)) : 1;
+  }
+  function applyStoredVolume() {
+    const prefs = state.prefs || {};
+    videoEl.volume = clampVolume(prefs.volume !== undefined ? prefs.volume : 1);
+    videoEl.muted = !!prefs.muted || videoEl.volume === 0;
+    if (volSlider) volSlider.value = String(videoEl.volume);
+    if (btnMuteIcon) btnMuteIcon.textContent = videoEl.muted ? "volume_off" : "volume_up";
+    if (volSlider) syncSliderFill(volSlider);
+    if (btnMute) btnMute.title = videoEl.muted ? "Activar sonido (M)" : "Silenciar (M)";
+  }
+
+  async function requestWakeLock() {
+    if (!("wakeLock" in navigator) || state.wakeLock || document.visibilityState !== "visible") return;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      state.wakeLock = lock;
+      if (lock && typeof lock.addEventListener === "function") {
+        lock.addEventListener("release", () => {
+          if (state.wakeLock === lock) state.wakeLock = null;
+        });
+      }
+    } catch {}
+  }
+  function releaseWakeLock() {
+    if (state.wakeLock) {
+      try { state.wakeLock.release(); } catch {}
+      state.wakeLock = null;
+    }
+  }
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (state.player.active && state.player.playing) requestWakeLock();
+    } else {
+      releaseWakeLock();
+    }
+  });
+
+  let gestureToastTimer = null;
+  function showGestureToast(text) {
+    if (!playerGestureToast) return;
+    playerGestureToast.textContent = text;
+    playerGestureToast.classList.remove("hidden");
+    if (gestureToastTimer) clearTimeout(gestureToastTimer);
+    gestureToastTimer = setTimeout(() => playerGestureToast.classList.add("hidden"), 900);
+  }
+
+  function clearAutoNext() {
+    if (state.player.autoNextTimer) {
+      clearTimeout(state.player.autoNextTimer);
+      state.player.autoNextTimer = null;
+    }
+    state.player.autoNextPending = null;
+    if (playerAutoNextEl) playerAutoNextEl.classList.add("hidden");
+  }
+  function nextEpisodeIndex() {
+    const p = state.player;
+    if (p.epIndex >= 0 && p.episodes && p.epIndex < p.episodes.length - 1) return p.epIndex + 1;
+    return -1;
+  }
+  function goToNextEpisode() {
+    const idx = nextEpisodeIndex();
+    if (idx < 0) return false;
+    clearAutoNext();
+    startEpisodePlayback(state.player.item, state.player.episodes, idx, 0, state.player.seasons);
+    return true;
+  }
+  function scheduleAutoNext() {
+    const idx = nextEpisodeIndex();
+    if (idx < 0) return;
+    const nextEp = state.player.episodes[idx];
+    const num = nextEp.number || (idx + 1);
+    const cleanName = String(nextEp.title || `Episodio ${num}`).replace(/^.*_[0-9]+$/, `Episodio ${num}`);
+    clearAutoNext();
+    state.player.autoNextPending = idx;
+    if (playerAutoNextTitle) playerAutoNextTitle.textContent = "Siguiente episodio en 5s";
+    if (playerAutoNextSub) playerAutoNextSub.textContent = `Ep ${num}${cleanName !== "Episodio " + num ? " · " + cleanName : ""}`;
+    if (playerAutoNextEl) playerAutoNextEl.classList.remove("hidden");
+    if (typeof playerAutoNextEl.focus === "function") {
+      try { playerAutoNextEl.focus({ preventScroll: true }); } catch {}
+    }
+    state.player.autoNextTimer = setTimeout(() => {
+      state.player.autoNextTimer = null;
+      if (!state.player.active) return;
+      if (nextEpisodeIndex() >= 0) goToNextEpisode();
+    }, 5000);
+  }
+
+  async function togglePip() {
+    if (!document.pictureInPictureEnabled || typeof videoEl.requestPictureInPicture !== "function") {
+      showToast("Picture-in-Picture no está disponible en este navegador");
+      return;
+    }
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await videoEl.requestPictureInPicture();
+      }
+    } catch (e) {
+      showToast("No se pudo activar Picture-in-Picture");
+    }
+  }
+  if (btnPip) {
+    if (!document.pictureInPictureEnabled || typeof videoEl.requestPictureInPicture !== "function") {
+      btnPip.style.display = "none";
+    }
+    btnPip.onclick = togglePip;
+  }
+  videoEl.addEventListener("enterpictureinpicture", () => {
+    if (btnPip) {
+      const icon = btnPip.querySelector(".ms");
+      if (icon) icon.textContent = "picture_in_picture";
+    }
+  });
+  videoEl.addEventListener("leavepictureinpicture", () => {
+    if (btnPip) {
+      const icon = btnPip.querySelector(".ms");
+      if (icon) icon.textContent = "picture_in_picture_alt";
+    }
+  });
+
+  function preparePrefsForPlayback() {
+    state.player.maxHeight = Number(state.prefs && state.prefs.maxHeight) || 0;
+    state.player.lastSubIndex = -1;
+    applyStoredVolume();
+  }
+
   function startMoviePlayback(item, startSec) {
+    clearAutoNext();
     state.player.item = item;
     state.player.episodes = [];
     state.player.seasons = [];
@@ -1710,6 +2740,7 @@
   }
 
   function startEpisodePlayback(showItem, episodes, epIndex, startSec, seasons) {
+    clearAutoNext();
     const ep = episodes[epIndex];
     if (!ep) return;
     state.player.item = showItem;
@@ -1741,6 +2772,19 @@
   }
 
   async function openAndResolve(contentId, seriesId, title, subtitle, hintDuration, startSec, trackIndex) {
+    const wasActive = state.player.active;
+    if (!wasActive) {
+      const hs = history.state || { base: state.baseRoute };
+      const base = hs.base || state.baseRoute;
+      const nextState = { base, overlay: { type: "player" } };
+      const url = buildRouteUrl(base);
+      if (hs.detailId) {
+        history.replaceState(nextState, "", url);
+      } else if (!hs.overlay || hs.overlay.type !== "player") {
+        nextState.overlayPushed = true;
+        history.pushState(nextState, "", url);
+      }
+    }
     playerOverlay.classList.remove("hidden");
     document.body.style.overflow = "hidden";
     state.player.active = true;
@@ -1748,7 +2792,8 @@
     state.player.seriesId = seriesId || "";
     state.player.duration = hintDuration || 0;
     state.player.seekOffset = Math.max(0, Math.floor(startSec || 0));
-    state.player.maxHeight = 0;
+    preparePrefsForPlayback();
+    activateFocusTrap("player", playerOverlay, btnPlayPause || $("player-close"));
 
     playerTitleEl.textContent = title || "Reproduciendo";
     playerSubEl.textContent = subtitle || "";
@@ -1766,6 +2811,8 @@
         return showPlayerError((res && res.errorText) || "No se pudo resolver el video.");
       }
       state.player.resolved = res;
+      state.player.audioTracks = res.audioTracks || [];
+      state.player.subtitles = res.subtitles || [];
       state.player.audioIndex = res.defaultAudio || 0;
       state.player.trackIndex = res.selectedTrackIndex || 0;
       if (res.duration > 0) state.player.duration = res.duration;
@@ -1788,9 +2835,13 @@
         opt.textContent = p.label;
         resSelect.appendChild(opt);
       });
-      resSelect.value = String(state.player.maxHeight || 0);
+      const prefH = Number(state.prefs && state.prefs.maxHeight) || 0;
+      const hasPref = presets.some((p) => Number(p.value) === prefH);
+      state.player.maxHeight = hasPref ? prefH : 0;
+      resSelect.value = String(state.player.maxHeight);
       resWrap.classList.remove("hidden");
     } else {
+      state.player.maxHeight = 0;
       resWrap.classList.add("hidden");
     }
 
@@ -1810,32 +2861,47 @@
       qualityWrap.classList.add("hidden");
     }
 
-    // Audio
+    // Audio (con preferencia persistente)
     const audios = res.audioTracks || [];
+    state.player.audioTracks = audios;
     if (audios.length > 1) {
       audioSelect.innerHTML = "";
       audios.forEach((a) => {
         const opt = document.createElement("option");
         opt.value = String(a.index);
-        opt.textContent = a.label;
-        if (a.index === (res.defaultAudio || 0)) opt.selected = true;
+        opt.dataset.lang = a.code || a.label || "";
+        opt.textContent = a.label || a.code || `Audio ${a.index + 1}`;
         audioSelect.appendChild(opt);
       });
+      const preferredAudio = pickPreferredAudioIndex(audios, res.defaultAudio || 0, state.prefs && state.prefs.audioLang);
+      state.player.audioIndex = preferredAudio;
+      audioSelect.value = String(preferredAudio);
       audioWrap.classList.remove("hidden");
     } else {
+      state.player.audioIndex = res.defaultAudio || 0;
       audioWrap.classList.add("hidden");
     }
 
-    // Subtítulos
+    // Subtítulos (con preferencia persistente)
+    const subs = res.subtitles || [];
+    state.player.subtitles = subs;
     subSelect.innerHTML = '<option value="-1">Sin subtítulos</option>';
-    (res.subtitles || []).forEach((s, idx) => {
+    subs.forEach((s, idx) => {
       const opt = document.createElement("option");
       opt.value = String(idx);
+      opt.dataset.lang = s.lang || s.label || "";
       opt.textContent = s.label || s.lang;
       subSelect.appendChild(opt);
     });
-    state.player.subIndex = -1;
-    subSelect.value = "-1";
+    let preferredSub = -1;
+    if (state.prefs && state.prefs.subLang === "off") {
+      preferredSub = -1;
+    } else if (state.prefs && state.prefs.subLang) {
+      preferredSub = findPreferredSubtitleIndex(subs, state.prefs.subLang);
+    }
+    state.player.subIndex = preferredSub;
+    state.player.lastSubIndex = preferredSub;
+    subSelect.value = String(preferredSub);
   }
 
   function attachSubtitles(offsetSec) {
@@ -1978,15 +3044,16 @@
     startStreamPlayback(clamped);
   }
 
-  function persistProgress() {
+  function persistProgress(force = false) {
     const p = state.player;
     if (!p.active || !p.item) return;
     const now = Date.now();
-    if (now - p.lastSavedAt < 5000) return;
+    if (!force && now - p.lastSavedAt < 5000) return;
     p.lastSavedAt = now;
     const cur = getRealCurrentTime();
     if (cur < 5) return;
     const ep = p.epIndex >= 0 ? p.episodes[p.epIndex] : null;
+    const next = (p.epIndex >= 0 && p.episodes && p.epIndex < p.episodes.length - 1) ? p.episodes[p.epIndex + 1] : null;
     saveItemProgress(p.item.id, {
       item: {
         id: p.item.id,
@@ -2005,12 +3072,17 @@
       duration: Math.floor(getRealDuration()),
       epId: ep ? ep.id : "",
       epLabel: ep ? `Ep ${ep.number || (p.epIndex + 1)}` : "",
+      nextEp: next ? { id: next.id, number: next.number || (p.epIndex + 2), title: next.title || "" } : null,
     });
   }
 
-  function closePlayer() {
-    persistProgress();
+  function closePlayer(opts = {}) {
+    const wasActive = state.player.active;
+    persistProgress(true);
+    clearAutoNext();
+    releaseWakeLock();
     state.player.active = false;
+    state.player.playing = false;
     state.player.playNonce++;
     destroyMediaSource();
     fetch(`/api/stream-stop?sid=${encodeURIComponent(CLIENT_SID)}`).catch(() => {});
@@ -2018,6 +3090,20 @@
     playerOverlay.classList.add("hidden");
     playerEpsDrawer.classList.add("hidden");
     document.body.style.overflow = "";
+    deactivateFocusTrap("player", opts.restoreFocus !== false);
+    const historyMode = opts.history === undefined ? true : opts.history;
+    const hs = history.state || {};
+    if (historyMode === true && hs.overlay && hs.overlay.type === "player") {
+      if (hs.overlayPushed) history.back();
+      else {
+        const base = hs.base || state.baseRoute;
+        history.replaceState({ base }, "", buildRouteUrl(base));
+      }
+    } else if (historyMode === "replace" && hs.overlay) {
+      const base = hs.base || state.baseRoute;
+      history.replaceState({ base }, "", buildRouteUrl(base));
+    }
+    if (wasActive) scheduleResumeStripRefresh();
   }
 
   let playerIdleTimer = null;
@@ -2033,29 +3119,125 @@
   }
   playerOverlay.addEventListener("mousemove", pokePlayerControls);
   playerOverlay.addEventListener("pointerdown", pokePlayerControls);
-  videoEl.addEventListener("click", () => {
+
+  let videoTapTimer = null;
+  let lastTouchTap = { t: 0, x: 0, y: 0, side: "" };
+  let touchSuppressClickUntil = 0;
+  function togglePlayPauseSafe() {
     if (videoEl.paused) videoEl.play().catch(() => {});
     else videoEl.pause();
     pokePlayerControls();
+  }
+  videoEl.addEventListener("click", () => {
+    if (Date.now() < touchSuppressClickUntil) return;
+    togglePlayPauseSafe();
   });
   videoEl.addEventListener("dblclick", () => {
     $("btn-fullscreen").click();
   });
 
-  videoEl.addEventListener("playing", () => { hidePlayerLoading(); btnPlayPauseIcon.textContent = "pause"; pokePlayerControls(); });
-  videoEl.addEventListener("pause", () => { btnPlayPauseIcon.textContent = "play_arrow"; playerOverlay.classList.remove("controls-idle"); persistProgress(); });
+  // Gestos táctiles en el video: doble tap ±SEEK_STEP y swipe para cerrar
+  videoEl.addEventListener("touchstart", (e) => {
+    if (!state.player.active) return;
+    const t = e.changedTouches && e.changedTouches[0];
+    if (!t) return;
+    const rect = videoEl.getBoundingClientRect();
+    const relX = (t.clientX - rect.left) / Math.max(1, rect.width);
+    const side = relX < 0.38 ? "left" : relX > 0.62 ? "right" : "center";
+    videoEl._touchInfo = { x: t.clientX, y: t.clientY, time: Date.now(), side };
+  }, { passive: true });
+
+  videoEl.addEventListener("touchend", (e) => {
+    if (!state.player.active) return;
+    const info = videoEl._touchInfo;
+    videoEl._touchInfo = null;
+    const t = e.changedTouches && e.changedTouches[0];
+    if (!info || !t) return;
+    const dx = t.clientX - info.x;
+    const dy = t.clientY - info.y;
+    const dt = Date.now() - info.time;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+
+    // Swipe vertical hacia abajo: cerrar reproductor
+    if (dy > 90 && absY > absX * 1.4) {
+      e.preventDefault();
+      touchSuppressClickUntil = Date.now() + 500;
+      closePlayer({ history: true });
+      return;
+    }
+    // Tap simple / doble tap
+    if (absX < 16 && absY < 16 && dt < 320) {
+      e.preventDefault();
+      touchSuppressClickUntil = Date.now() + 450;
+      const now = Date.now();
+      const isDouble = now - lastTouchTap.t < 320 && lastTouchTap.side === info.side && info.side !== "center" && Math.abs(info.x - lastTouchTap.x) < 60;
+      if (isDouble) {
+        if (videoTapTimer) { clearTimeout(videoTapTimer); videoTapTimer = null; }
+        lastTouchTap = { t: 0, x: 0, y: 0, side: "" };
+        const delta = info.side === "left" ? -SEEK_STEP : SEEK_STEP;
+        seekTo(getRealCurrentTime() + delta);
+        showGestureToast(`${delta > 0 ? "+" : "−"}${SEEK_STEP}s`);
+      } else {
+        lastTouchTap = { t: now, x: info.x, y: info.y, side: info.side };
+        if (videoTapTimer) clearTimeout(videoTapTimer);
+        videoTapTimer = setTimeout(() => {
+          videoTapTimer = null;
+          togglePlayPauseSafe();
+        }, 280);
+      }
+    }
+  }, { passive: false });
+
+  // Swipe derecha sobre el drawer de episodios para cerrarlo
+  let drawerTouchX = null;
+  playerEpsDrawer.addEventListener("touchstart", (e) => {
+    const t = e.changedTouches && e.changedTouches[0];
+    drawerTouchX = t ? t.clientX : null;
+  }, { passive: true });
+  playerEpsDrawer.addEventListener("touchend", (e) => {
+    const t = e.changedTouches && e.changedTouches[0];
+    if (!t || drawerTouchX === null) return;
+    if (t.clientX - drawerTouchX > 70) playerEpsDrawer.classList.add("hidden");
+    drawerTouchX = null;
+  }, { passive: true });
+
+  videoEl.addEventListener("playing", () => {
+    hidePlayerLoading();
+    state.player.playing = true;
+    btnPlayPauseIcon.textContent = "pause";
+    requestWakeLock();
+    pokePlayerControls();
+  });
+  videoEl.addEventListener("pause", () => {
+    state.player.playing = false;
+    btnPlayPauseIcon.textContent = "play_arrow";
+    playerOverlay.classList.remove("controls-idle");
+    releaseWakeLock();
+    persistProgress();
+  });
   videoEl.addEventListener("waiting", () => { if (state.player.active) showPlayerLoading("Almacenando en búfer..."); });
   videoEl.addEventListener("canplay", hidePlayerLoading);
   videoEl.addEventListener("timeupdate", () => { updateSeekUI(); persistProgress(); });
   videoEl.addEventListener("ended", () => {
-    if (state.player.epIndex >= 0 && state.player.epIndex < state.player.episodes.length - 1) {
-      startEpisodePlayback(state.player.item, state.player.episodes, state.player.epIndex + 1, 0, state.player.seasons);
-    }
+    state.player.playing = false;
+    releaseWakeLock();
+    if (nextEpisodeIndex() >= 0) scheduleAutoNext();
   });
   videoEl.addEventListener("error", () => {
     if (!state.player.active || state.player.usingHls) return;
     showPlayerError("No se pudo reproducir el video en este navegador. Probá otra resolución o calidad.");
   });
+  if (playerAutoNextEl) {
+    playerAutoNextEl.setAttribute("tabindex", "-1");
+    const nowBtn = $("player-autonext-now");
+    if (nowBtn) nowBtn.onclick = () => { if (nextEpisodeIndex() >= 0) goToNextEpisode(); };
+    const cancelBtn = $("player-autonext-cancel");
+    if (cancelBtn) cancelBtn.onclick = () => {
+      clearAutoNext();
+      showToast("Auto-siguiente cancelado");
+    };
+  }
 
   // UI Listeners
   $("brand-btn").onclick = () => navigateToView("home");
@@ -2066,7 +3248,11 @@
 
   $("search-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    runSearch($("search-input").value, 1, true);
+    const q = ($("search-input").value || "").trim();
+    if (!q) return;
+    abortSearchSuggestions();
+    if (searchPopover) searchPopover.classList.add("hidden");
+    navigateRoute({ view: "search", params: { q } });
   });
 
   loadMoreBtn.onclick = () => {
@@ -2078,9 +3264,9 @@
     }
   };
 
-  $("detail-backdrop").onclick = closeDetail;
-  $("detail-close").onclick = closeDetail;
-  $("player-close").onclick = closePlayer;
+  $("detail-backdrop").onclick = () => closeDetail();
+  $("detail-close").onclick = () => closeDetail();
+  $("player-close").onclick = () => closePlayer({ history: true });
 
   playerEpsToggle.onclick = () => playerEpsDrawer.classList.toggle("hidden");
   $("player-eps-close").onclick = () => playerEpsDrawer.classList.add("hidden");
@@ -2089,25 +3275,26 @@
     if (videoEl.paused) videoEl.play().catch(() => {});
     else videoEl.pause();
   };
-  $("btn-back-15").onclick = () => seekTo(getRealCurrentTime() - 15);
-  $("btn-fwd-15").onclick = () => seekTo(getRealCurrentTime() + 15);
-  btnNextEp.onclick = () => {
-    if (state.player.epIndex >= 0 && state.player.epIndex < state.player.episodes.length - 1) {
-      startEpisodePlayback(state.player.item, state.player.episodes, state.player.epIndex + 1, 0, state.player.seasons);
-    }
-  };
+  const btnBack10 = $("btn-back-10");
+  const btnFwd10 = $("btn-fwd-10");
+  if (btnBack10) btnBack10.onclick = () => seekTo(getRealCurrentTime() - SEEK_STEP);
+  if (btnFwd10) btnFwd10.onclick = () => seekTo(getRealCurrentTime() + SEEK_STEP);
+  btnNextEp.onclick = () => goToNextEpisode();
 
   btnMute.onclick = () => {
     videoEl.muted = !videoEl.muted;
     btnMuteIcon.textContent = videoEl.muted ? "volume_off" : "volume_up";
+    btnMute.title = videoEl.muted ? "Activar sonido (M)" : "Silenciar (M)";
+    savePrefs({ muted: videoEl.muted, volume: videoEl.volume });
   };
   volSlider.addEventListener("input", () => {
-    videoEl.volume = Number(volSlider.value);
+    videoEl.volume = clampVolume(volSlider.value);
     videoEl.muted = videoEl.volume === 0;
     btnMuteIcon.textContent = videoEl.muted ? "volume_off" : "volume_up";
     syncSliderFill(volSlider);
+    savePrefs({ volume: videoEl.volume, muted: videoEl.muted });
   });
-  syncSliderFill(volSlider);
+  applyStoredVolume();
 
   seekSlider.addEventListener("input", () => {
     state.player.seekingDrag = true;
@@ -2121,10 +3308,13 @@
 
   resSelect.addEventListener("change", () => {
     state.player.maxHeight = parseInt(resSelect.value, 10) || 0;
+    savePrefs({ maxHeight: state.player.maxHeight });
     startStreamPlayback(getRealCurrentTime());
   });
   audioSelect.addEventListener("change", () => {
     state.player.audioIndex = parseInt(audioSelect.value, 10) || 0;
+    const opt = audioSelect.options[audioSelect.selectedIndex];
+    savePrefs({ audioLang: (opt && (opt.dataset.lang || opt.textContent)) || "" });
     startStreamPlayback(getRealCurrentTime());
   });
   qualitySelect.addEventListener("change", () => {
@@ -2133,8 +3323,31 @@
   });
   subSelect.addEventListener("change", () => {
     state.player.subIndex = parseInt(subSelect.value, 10);
+    state.player.lastSubIndex = state.player.subIndex;
+    const opt = subSelect.options[subSelect.selectedIndex];
+    savePrefs({ subLang: state.player.subIndex < 0 ? "off" : ((opt && (opt.dataset.lang || opt.textContent)) || "") });
     attachSubtitles(state.player.seekOffset);
   });
+  function toggleSubtitles() {
+    const subs = state.player.subtitles || [];
+    if (!subs.length) {
+      showToast("Este título no tiene subtítulos disponibles");
+      return;
+    }
+    if (state.player.subIndex >= 0) {
+      state.player.lastSubIndex = state.player.subIndex;
+      state.player.subIndex = -1;
+      savePrefs({ subLang: "off" });
+    } else {
+      const idx = (state.player.lastSubIndex >= 0 && state.player.lastSubIndex < subs.length) ? state.player.lastSubIndex : 0;
+      state.player.subIndex = idx;
+      const s = subs[idx];
+      savePrefs({ subLang: (s && (s.lang || s.label)) || "" });
+    }
+    subSelect.value = String(state.player.subIndex);
+    attachSubtitles(state.player.seekOffset);
+    showGestureToast(state.player.subIndex >= 0 ? "Subtítulos activados" : "Subtítulos desactivados");
+  }
 
   $("btn-fullscreen").onclick = () => {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -2156,16 +3369,37 @@
       return;
     }
     if (e.key === "Escape") {
-      if (state.player.active) closePlayer();
+      if (state.player.active) closePlayer({ history: true });
       else if (!castModal.classList.contains("hidden")) closeCastModal();
       else if (!detailModal.classList.contains("hidden")) closeDetail();
     } else if (state.player.active) {
       pokePlayerControls();
       if (e.key === " ") { e.preventDefault(); btnPlayPause.click(); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(getRealCurrentTime() + 15); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(getRealCurrentTime() - 15); }
-      else if (e.key === "f" || e.key === "F") { $("btn-fullscreen").click(); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(getRealCurrentTime() + SEEK_STEP); showGestureToast(`+${SEEK_STEP}s`); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(getRealCurrentTime() - SEEK_STEP); showGestureToast(`−${SEEK_STEP}s`); }
+      else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        videoEl.volume = clampVolume(videoEl.volume + 0.05);
+        videoEl.muted = videoEl.volume === 0;
+        volSlider.value = String(videoEl.volume);
+        syncSliderFill(volSlider);
+        btnMuteIcon.textContent = videoEl.muted ? "volume_off" : "volume_up";
+        savePrefs({ volume: videoEl.volume, muted: videoEl.muted });
+        showGestureToast(`Volumen ${Math.round(videoEl.volume * 100)}%`);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        videoEl.volume = clampVolume(videoEl.volume - 0.05);
+        videoEl.muted = videoEl.volume === 0;
+        volSlider.value = String(videoEl.volume);
+        syncSliderFill(volSlider);
+        btnMuteIcon.textContent = videoEl.muted ? "volume_off" : "volume_up";
+        savePrefs({ volume: videoEl.volume, muted: videoEl.muted });
+        showGestureToast(`Volumen ${Math.round(videoEl.volume * 100)}%`);
+      } else if (e.key === "f" || e.key === "F") { $("btn-fullscreen").click(); }
       else if (e.key === "m" || e.key === "M") { btnMute.click(); }
+      else if (e.key === "p" || e.key === "P") { e.preventDefault(); togglePip(); }
+      else if (e.key === "c" || e.key === "C") { e.preventDefault(); toggleSubtitles(); }
+      else if (e.key === "n" || e.key === "N") { e.preventDefault(); if (!goToNextEpisode()) showToast("No hay siguiente episodio"); }
     }
   });
 
@@ -2191,10 +3425,16 @@
     return "TV";
   }
 
-  async function quickCastItem(item) {
+  async function quickCastItem(item, opts = {}) {
     const prog = getItemProgress(item.id);
     if (isSeriesItem(item)) {
-      const det = await fetchDetailCached(item.id);
+      let det;
+      try {
+        det = await fetchDetailCached(item.id);
+      } catch (e) {
+        showToast("No se pudo preparar el cast: " + (e.message || "error de red"));
+        return;
+      }
       const eps = (det && det.episodes) || [];
       const seasons = cleanSeasonsList(det && det.seasons);
       if (eps.length) {
@@ -2205,7 +3445,7 @@
           if (found >= 0) { epIdx = found; startSec = prog.position || 0; }
         }
         const ep = eps[epIdx];
-        const rich = Object.assign({}, item, det.item || {});
+        const rich = mergeDefinedDetail(item, det.item || {});
         const num = ep.number || (epIdx + 1);
         const cleanName = String(ep.title || `Episodio ${num}`).replace(/^.*_[0-9]+$/, `Episodio ${num}`);
         return requestCastPayload({
@@ -2220,7 +3460,7 @@
           poster: rich.poster || "",
           duration: parseDurationSec(ep.duration || rich.duration),
           start: startSec,
-        });
+        }, opts);
       }
     }
     requestCastPayload({
@@ -2231,22 +3471,30 @@
       poster: item.poster || "",
       duration: parseDurationSec(item.duration),
       start: prog && prog.position > 20 ? prog.position : 0,
-    });
+    }, opts);
   }
 
-  function requestCastPayload(payload) {
+  function requestCastPayload(payload, opts = {}) {
+    const device = state.cast.selectedDevice;
+    if (opts.direct && device && device.host) {
+      return sendToTv(device, payload);
+    }
     state.cast.pendingPayload = payload;
-    openCastModal(`Elegí en qué TV reproducir "${payload.title}"`);
+    openCastModal(`Elegí en qué TV reproducir "${payload.title}"${opts.direct && !device ? " (no hay TV seleccionada todavía)" : ""}`);
   }
 
-  function closeCastModal() {
+  function closeCastModal(opts = {}) {
+    const wasOpen = !castModal.classList.contains("hidden");
     castModal.classList.add("hidden");
+    deactivateFocusTrap("cast", opts.restoreFocus !== false);
     state.cast.pendingPayload = null;
+    if (wasOpen) scheduleResumeStripRefresh();
   }
 
   async function openCastModal(subtitleText) {
     castModalSub.textContent = subtitleText || "Detección automática en tu red Wi-Fi (Google TV, Samsung y Roku)";
     castModal.classList.remove("hidden");
+    activateFocusTrap("cast", castModal, castScanBtn || $("cast-close"));
     await scanCastDevices(false);
   }
 
@@ -2618,7 +3866,7 @@
       subIndex: p.subIndex,
       maxHeight: p.maxHeight || 0,
     };
-    closePlayer();
+    closePlayer({ history: "replace", restoreFocus: false });
     requestCastPayload(payload);
   };
 
@@ -2643,13 +3891,15 @@
     showToast(nextVal ? "Auto-siguiente episodio activado" : "Auto-siguiente episodio desactivado");
   };
 
-  $("dock-back-15").onclick = () => {
+  const dockBack10 = $("dock-back-10");
+  const dockFwd10 = $("dock-fwd-10");
+  if (dockBack10) dockBack10.onclick = () => {
     const cur = (state.cast.status && state.cast.status.currentTime) || 0;
-    sendCastControl("seek", Math.max(0, cur - 15));
+    sendCastControl("seek", Math.max(0, cur - SEEK_STEP));
   };
-  $("dock-fwd-15").onclick = () => {
+  if (dockFwd10) dockFwd10.onclick = () => {
     const cur = (state.cast.status && state.cast.status.currentTime) || 0;
-    sendCastControl("seek", cur + 15);
+    sendCastControl("seek", cur + SEEK_STEP);
   };
   $("dock-stop").onclick = () => sendCastControl("stop");
 
@@ -2670,6 +3920,101 @@
   dockAudioSelect.addEventListener("change", () => sendCastControl("audio", parseInt(dockAudioSelect.value, 10)));
   dockSubSelect.addEventListener("change", () => sendCastControl("subtitle", parseInt(dockSubSelect.value, 10)));
 
-  // Inicio: sincronizar estado LAN y cargar portada
-  hydrateUserStateFromServer().finally(() => loadRootView("home"));
+  // ==================== INFINITE SCROLL ====================
+  if (loadMoreWrapEl && "IntersectionObserver" in window) {
+    const loadMoreObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (!entry.isIntersecting) return;
+        if (state.player.active || !detailModal.classList.contains("hidden") || !castModal.classList.contains("hidden")) return;
+        if (loadMoreWrapEl.classList.contains("hidden") || loadMoreBtn.disabled) return;
+        if (state.view === "catalogs" && state.catalog.loading) return;
+        loadMoreBtn.click();
+      });
+    }, { rootMargin: "500px 0px" });
+    loadMoreObserver.observe(loadMoreWrapEl);
+  }
+
+  // Chip "Filtros" del subnav móvil
+  if (mobileSubnavEl) {
+    mobileSubnavEl.addEventListener("click", (e) => {
+      const btn = e.target.closest('[data-action="filters"]');
+      if (!btn) return;
+      if (filterBarEl.classList.contains("hidden") || !filterBarEl.children.length) {
+        showToast("Esta sección no tiene filtros disponibles");
+        return;
+      }
+      filterBarEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      filterBarEl.classList.remove("filter-pulse");
+      void filterBarEl.offsetWidth;
+      filterBarEl.classList.add("filter-pulse");
+      setTimeout(() => filterBarEl.classList.remove("filter-pulse"), 900);
+      const first = filterBarEl.querySelector("select, button");
+      if (first) { try { first.focus({ preventScroll: true }); } catch {} }
+    });
+  }
+
+  // ==================== HISTORY / POPSTATE ====================
+  function handlePopState() {
+    const parsed = parseLocationRoute();
+    const hs = history.state || {};
+    const base = hs.base || { view: parsed.view, params: parsed.params };
+    const detailId = hs.detailId || parsed.detailId || "";
+    const hasPlayerState = !!(hs.overlay && hs.overlay.type === "player");
+
+    if (!castModal.classList.contains("hidden")) {
+      closeCastModal({ restoreFocus: false });
+    }
+    if (state.player.active && !hasPlayerState) {
+      closePlayer({ history: false, restoreFocus: false });
+    }
+    if (!detailId && !detailModal.classList.contains("hidden")) {
+      closeDetail({ history: false, restoreFocus: true });
+    }
+    if (detailId) {
+      if (state.openDetailId !== detailId || detailModal.classList.contains("hidden")) {
+        openDetailById(detailId, { history: false });
+      }
+      return;
+    }
+    if (state.player.active && hasPlayerState) return;
+    const sameRoute = routeIdKey(base) === routeIdKey(state.baseRoute);
+    if (sameRoute) {
+      if (!restoreScrollForRoute(base)) window.scrollTo({ top: 0, behavior: "auto" });
+    } else {
+      applyBaseRoute(base, { restoreScroll: true });
+    }
+  }
+  window.addEventListener("popstate", handlePopState);
+
+  async function bootstrapApp() {
+    const parsed = parseLocationRoute();
+    if (parsed.detailId) {
+      const base = { view: "home", params: {} };
+      state.baseRoute = base;
+      history.replaceState({ base, detailId: parsed.detailId }, "", "/title/" + encodeURIComponent(parsed.detailId));
+      openDetailById(parsed.detailId, { history: false });
+      applyBaseRoute(base, { restoreScroll: false }).catch(() => {});
+      return;
+    }
+    if (parsed.view === "search" && !parsed.params.q) {
+      const base = { view: "home", params: {} };
+      state.baseRoute = base;
+      history.replaceState({ base }, "", "/");
+      await applyBaseRoute(base, { restoreScroll: false });
+      return;
+    }
+    state.baseRoute = parsed;
+    history.replaceState({ base: parsed }, "", buildRouteUrl(parsed));
+    await applyBaseRoute(parsed, { restoreScroll: false });
+  }
+
+  // ==================== SERVICE WORKER (PWA) ====================
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    });
+  }
+
+  // Inicio: sincronizar estado LAN y cargar portada / ruta inicial
+  hydrateUserStateFromServer().finally(() => bootstrapApp());
 })();

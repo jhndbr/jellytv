@@ -5,11 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#10131a">
   <title>JellyTV — Cine, Series & Cast a TV</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&family=Roboto:wght@400;500;700&family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..700,0..1,-50..200" rel="stylesheet">
+  <meta name="description" content="Explora películas y series y envía la reproducción a tu Google TV, Samsung Smart TV o Roku desde tu red local.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="JellyTV">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/fonts/fonts.css">
   <link rel="stylesheet" href="/style.css">
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1" defer></script>
+  <script src="/vendor/hls.min.js" defer></script>
 </head>
 <body>
   <div class="app-shell" id="app-shell">
@@ -110,14 +117,17 @@
         </div>
       </header>
 
-      <!-- Mobile Secondary Category Ribbon (Anime / Infantil / Explorar) -->
-      <div class="md-mobile-subnav" id="mobile-subnav" aria-label="Más secciones">
+      <!-- Mobile Secondary Category & Unified Filter Ribbon -->
+      <div class="md-mobile-subnav" id="mobile-subnav" aria-label="Secciones y filtros">
+        <button type="button" class="md-filter-chip md-filter-toggle" data-action="filters"><span class="ms">tune</span>Filtros</button>
         <button type="button" class="md-filter-chip" data-view="anime"><span class="ms">animation</span>Anime</button>
         <button type="button" class="md-filter-chip" data-view="kids"><span class="ms">child_care</span>Infantil</button>
         <button type="button" class="md-filter-chip" data-view="explore"><span class="ms">explore</span>Explorar A–Z</button>
+        <button type="button" class="md-filter-chip" data-view="mylist"><span class="ms">bookmark</span>Mi Lista</button>
       </div>
 
       <main id="app-main" class="md-main">
+        <section id="resume-strip" class="md-resume-strip hidden" aria-label="Continuar viendo y próximos episodios"></section>
         <section id="hero" class="md-hero hidden" aria-label="Destacados"></section>
         <section id="platform-strip" class="md-platform-strip hidden" aria-label="Plataformas"></section>
         <section id="catalog-bar" class="md-surface-panel hidden"></section>
@@ -207,7 +217,7 @@
         <div id="player-loading-text">Preparando transmisión...</div>
       </div>
       <div id="player-error" class="player-error hidden"></div>
-      <aside id="player-eps-drawer" class="eps-drawer hidden">
+      <aside id="player-eps-drawer" class="eps-drawer hidden" aria-label="Lista de episodios">
         <div class="eps-drawer-head">
           <span>Episodios</span>
           <button type="button" class="md-icon-btn" id="player-eps-close" aria-label="Cerrar lista">
@@ -216,6 +226,16 @@
         </div>
         <div id="player-eps-list" class="eps-drawer-list"></div>
       </aside>
+      <div id="player-autonext" class="player-autonext hidden" role="region" aria-live="polite" aria-label="Siguiente episodio automático">
+        <span class="ms">skip_next</span>
+        <div class="player-autonext-text">
+          <div id="player-autonext-title" class="player-autonext-title">Siguiente episodio en 5s</div>
+          <div id="player-autonext-sub" class="player-autonext-sub"></div>
+        </div>
+        <button type="button" class="md-filled-btn md-btn-sm" id="player-autonext-now">Ver ahora</button>
+        <button type="button" class="md-tonal-btn md-btn-sm" id="player-autonext-cancel">Cancelar</button>
+      </div>
+      <div id="player-gesture-toast" class="player-gesture-toast hidden" aria-hidden="true"></div>
     </div>
 
     <div class="player-controls">
@@ -229,16 +249,16 @@
           <button type="button" class="md-icon-btn md-icon-primary" id="btn-play-pause" title="Reproducir / Pausar (Espacio)">
             <span class="ms filled" id="btn-play-pause-icon">play_arrow</span>
           </button>
-          <button type="button" class="md-icon-btn" id="btn-back-15" title="Retroceder 15s (←)">
+          <button type="button" class="md-icon-btn" id="btn-back-10" title="Retroceder 10s (←)" aria-label="Retroceder 10 segundos">
             <span class="ms">replay_10</span>
           </button>
-          <button type="button" class="md-icon-btn" id="btn-fwd-15" title="Adelantar 15s (→)">
+          <button type="button" class="md-icon-btn" id="btn-fwd-10" title="Adelantar 10s (→)" aria-label="Adelantar 10 segundos">
             <span class="ms">forward_10</span>
           </button>
           <button type="button" class="md-tonal-btn md-btn-sm hidden" id="btn-next-ep" title="Siguiente episodio">
             <span class="ms">skip_next</span><span>Siguiente</span>
           </button>
-          <button type="button" class="md-icon-btn" id="btn-mute" title="Silenciar (M)">
+          <button type="button" class="md-icon-btn" id="btn-mute" title="Silenciar (M)" aria-label="Silenciar">
             <span class="ms" id="btn-mute-icon">volume_up</span>
           </button>
           <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="1" class="md-slider md-vol-slider" title="Volumen" aria-label="Volumen">
@@ -257,13 +277,16 @@
             <span class="ms">audiotrack</span>
             <select id="audio-select"></select>
           </label>
-          <label class="md-select-field" title="Subtítulos">
+          <label class="md-select-field" title="Subtítulos (C)">
             <span class="ms">subtitles</span>
             <select id="sub-select">
               <option value="-1">Sin subtítulos</option>
             </select>
           </label>
-          <button type="button" class="md-icon-btn" id="btn-fullscreen" title="Pantalla completa (F)">
+          <button type="button" class="md-icon-btn" id="btn-pip" title="Picture-in-Picture (P)" aria-label="Picture-in-Picture">
+            <span class="ms">picture_in_picture_alt</span>
+          </button>
+          <button type="button" class="md-icon-btn" id="btn-fullscreen" title="Pantalla completa (F)" aria-label="Pantalla completa">
             <span class="ms">fullscreen</span>
           </button>
         </div>
@@ -372,13 +395,13 @@
           <button type="button" class="md-icon-btn hidden" id="dock-prev-ep" title="Episodio anterior">
             <span class="ms">skip_previous</span>
           </button>
-          <button type="button" class="md-icon-btn" id="dock-back-15" title="Retroceder 15s">
+          <button type="button" class="md-icon-btn" id="dock-back-10" title="Retroceder 10s" aria-label="Retroceder 10 segundos">
             <span class="ms">replay_10</span>
           </button>
           <button type="button" class="md-icon-btn md-icon-primary" id="dock-play-pause" title="Pausar / Reanudar">
             <span class="ms filled" id="dock-play-icon">pause</span>
           </button>
-          <button type="button" class="md-icon-btn" id="dock-fwd-15" title="Adelantar 15s">
+          <button type="button" class="md-icon-btn" id="dock-fwd-10" title="Adelantar 10s" aria-label="Adelantar 10 segundos">
             <span class="ms">forward_10</span>
           </button>
           <button type="button" class="md-icon-btn hidden" id="dock-next-ep" title="Siguiente episodio">

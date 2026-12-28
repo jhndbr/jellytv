@@ -23,6 +23,33 @@ var Module = require("module");
 var pkg = require("./package.json");
 var STARTED_AT = Date.now();
 
+// 0. Cargar configuración local desde .env (sin dependencias; no pisa env ya definidas)
+(function loadDotEnv() {
+  try {
+    var envFile = path.join(__dirname, ".env");
+    if (!fs.existsSync(envFile)) return;
+    var lines = fs.readFileSync(envFile, "utf8").split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#") continue;
+      if (line.indexOf("export ") === 0) line = line.slice(7).trim();
+      var eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      var key = line.slice(0, eq).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || process.env[key] !== undefined) continue;
+      var val = line.slice(eq + 1).trim();
+      if (
+        val.length >= 2 &&
+        ((val.charAt(0) === '"' && val.charAt(val.length - 1) === '"') ||
+          (val.charAt(0) === "'" && val.charAt(val.length - 1) === "'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      process.env[key] = val;
+    }
+  } catch (e) {}
+})();
+
 // 1. Detectar IP LAN principal
 function getLanIp() {
   if (process.env.LAN_IP) return process.env.LAN_IP;
@@ -357,6 +384,9 @@ var MIME_TYPES = {
   ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
 function sendJson(res, status, obj, req) {
@@ -1619,6 +1649,11 @@ var webServer = http.createServer(function (req, res) {
       if (err) return sendJson(res, 502, { returnValue: false, errorText: err.message });
       sendJson(res, 200, data, req);
     });
+  }
+
+  // Fallback SPA para rutas directas (/movies, /catalogs/netflix/movie, /title/tt123, /search?q=...)
+  if ((req.method === "GET" || req.method === "HEAD") && !/^\/(?:api|hls|hls-cast|stream|dlna-stream|sub|sub-srt)(?:\/|$)/.test(pathname) && !/\.[a-z0-9]+$/i.test(pathname)) {
+    if (serveStaticFile("/", req, res)) return;
   }
 
   res.writeHead(404, { "Content-Type": "text/plain" });
