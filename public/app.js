@@ -1540,11 +1540,9 @@
       resumeStripEl.classList.add("hidden");
       return;
     }
-    const upcomingCount = list.filter((p) => p.nextEp && p.nextEp.id).length;
     resumeStripEl.innerHTML = `
       <div class="resume-head">
-        <div class="resume-head-title"><span class="ms" aria-hidden="true">play_circle</span>Continuar viendo${upcomingCount ? " y próximos episodios" : ""}</div>
-        <span class="md-section-label">${list.length} en curso</span>
+        <div class="resume-head-title"><span class="ms" aria-hidden="true">play_circle</span>Continuar viendo</div>
       </div>
       <div class="resume-rail" id="resume-rail"></div>
     `;
@@ -1553,30 +1551,30 @@
       const item = p.item;
       const card = document.createElement("article");
       card.className = "resume-card";
+      card.tabIndex = 0;
       const poster = buildImageCandidates([item.poster, item.backdrop, item.landscape], item.id)[0] || "";
       const pct = p.duration > 60 ? Math.min(100, Math.round((p.position / p.duration) * 100)) : 0;
       const subParts = [];
       if (p.epLabel) subParts.push(p.epLabel);
-      if (item.year && item.year !== "—") subParts.push(item.year);
       if (p.duration > 60) subParts.push(`${formatTime(p.position)} / ${formatTime(p.duration)}`);
       const nextEp = p.nextEp && p.nextEp.id ? p.nextEp : null;
-      const nextLabel = nextEp ? `Próximo: ${nextEp.number ? "Ep " + nextEp.number : "siguiente episodio"}` : "";
       card.innerHTML = `
         ${poster ? `<img class="resume-poster" loading="lazy" referrerpolicy="no-referrer" src="${esc(poster)}" alt="">` : '<span class="resume-poster" aria-hidden="true"></span>'}
         <div class="resume-info">
           <div class="resume-title">${esc(item.title || "Sin título")}</div>
-          <div class="resume-sub">${esc(subParts.join(" · "))}</div>
-          ${nextEp ? `<span class="resume-upnext"><span class="ms">skip_next</span>${esc(nextLabel)}</span>` : ""}
+          ${subParts.length ? `<div class="resume-sub">${esc(subParts.join(" · "))}</div>` : ""}
           <div class="resume-progress" aria-hidden="true"><i style="width:${pct}%"></i></div>
           <div class="resume-actions">
-            <button type="button" class="md-filled-btn resume-play-btn"><span class="ms filled">play_arrow</span><span>${p.epLabel ? "Continuar" : "Seguir"}</span></button>
-            <button type="button" class="md-tonal-btn resume-cast-btn" title="Enviar a la última TV"><span class="ms">cast</span><span>TV</span></button>
-            ${nextEp ? '<button type="button" class="md-outlined-btn resume-next-btn"><span class="ms">skip_next</span><span>Siguiente ep.</span></button>' : ""}
+            <button type="button" class="md-filled-btn resume-play-btn"><span class="ms filled">play_arrow</span><span>Continuar</span></button>
+            ${nextEp ? '<button type="button" class="md-tonal-btn resume-next-btn"><span class="ms">skip_next</span><span>Siguiente</span></button>' : ""}
           </div>
         </div>
       `;
+      card.onclick = (e) => {
+        if (e.target.closest("button")) return;
+        quickPlayItem(item);
+      };
       card.querySelector(".resume-play-btn").onclick = () => quickPlayItem(item);
-      card.querySelector(".resume-cast-btn").onclick = () => quickCastItem(item, { direct: true });
       const nextBtn = card.querySelector(".resume-next-btn");
       if (nextBtn) nextBtn.onclick = () => playNextFromResume(item, nextEp.id);
       card.addEventListener("keydown", (e) => {
@@ -2564,6 +2562,8 @@
         if (prog && prog.epId) {
           const found = eps.findIndex((e) => e.id === prog.epId);
           if (found >= 0) { epIdx = found; startSec = prog.position || 0; }
+        } else if (prog && prog.position > 20) {
+          startSec = prog.position;
         }
         return startEpisodePlayback(mergeDefinedDetail(item, det.item || {}), eps, epIdx, startSec, seasons);
       }
@@ -2939,8 +2939,15 @@
     if (canUseHls) {
       try {
         const hlsStart = `${res.hlsStartUrl}&start=${offset}&audio=${state.player.audioIndex}&maxHeight=${state.player.maxHeight}&sid=${encodeURIComponent(CLIENT_SID)}`;
-        const hData = await fetch(hlsStart).then((r) => r.json());
+        const hRes = await fetch(hlsStart);
+        const hData = await hRes.json().catch(() => null);
         if (nonce !== state.player.playNonce || !state.player.active) return;
+        if (hRes.status === 404 && !state.player._reResolvedOnce) {
+          state.player._reResolvedOnce = true;
+          const p = state.player;
+          return openAndResolve(p.contentId, p.seriesId, playerTitleEl.textContent, playerSubEl.textContent, p.duration, offset, p.selectedTrackIndex);
+        }
+        state.player._reResolvedOnce = false;
         if (!hData || !hData.ok || !hData.hlsUrl) throw new Error((hData && hData.error) || "Fallo HLS");
 
         state.player.usingHls = true;
@@ -3089,6 +3096,10 @@
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     playerOverlay.classList.add("hidden");
     playerEpsDrawer.classList.add("hidden");
+    const playerOptsMenu = $("player-options-menu");
+    if (playerOptsMenu && playerOptsMenu.matches && playerOptsMenu.matches(":popover-open")) {
+      try { playerOptsMenu.hidePopover(); } catch {}
+    }
     document.body.style.overflow = "";
     deactivateFocusTrap("player", opts.restoreFocus !== false);
     const historyMode = opts.history === undefined ? true : opts.history;
@@ -3107,12 +3118,16 @@
   }
 
   let playerIdleTimer = null;
+  function isPopoverOpen(el) {
+    if (!el) return false;
+    try { return el.matches(":popover-open"); } catch { return !el.classList.contains("hidden") && el.style.display === "block"; }
+  }
   function pokePlayerControls() {
     playerOverlay.classList.remove("controls-idle");
     if (playerIdleTimer) clearTimeout(playerIdleTimer);
-    if (!state.player.active || videoEl.paused || !playerEpsDrawer.classList.contains("hidden")) return;
+    if (!state.player.active || videoEl.paused || !playerEpsDrawer.classList.contains("hidden") || isPopoverOpen($("player-options-menu"))) return;
     playerIdleTimer = setTimeout(() => {
-      if (state.player.active && !videoEl.paused && playerEpsDrawer.classList.contains("hidden")) {
+      if (state.player.active && !videoEl.paused && playerEpsDrawer.classList.contains("hidden") && !isPopoverOpen($("player-options-menu"))) {
         playerOverlay.classList.add("controls-idle");
       }
     }, 3200);
@@ -3443,6 +3458,8 @@
         if (prog && prog.epId) {
           const found = eps.findIndex((e) => e.id === prog.epId);
           if (found >= 0) { epIdx = found; startSec = prog.position || 0; }
+        } else if (prog && prog.position > 20) {
+          startSec = prog.position;
         }
         const ep = eps[epIdx];
         const rich = mergeDefinedDetail(item, det.item || {});
@@ -3492,7 +3509,7 @@
   }
 
   async function openCastModal(subtitleText) {
-    castModalSub.textContent = subtitleText || "Detección automática en tu red Wi-Fi (Google TV, Samsung y Roku)";
+    castModalSub.textContent = subtitleText || "Elegí un televisor en tu red";
     castModal.classList.remove("hidden");
     activateFocusTrap("cast", castModal, castScanBtn || $("cast-close"));
     await scanCastDevices(false);
@@ -3869,6 +3886,50 @@
     closePlayer({ history: "replace", restoreFocus: false });
     requestCastPayload(payload);
   };
+
+  function setupOptionsPopover(triggerBtn, menuEl, onToggle) {
+    if (!triggerBtn || !menuEl) return;
+    const supportsAnchor = typeof CSS !== "undefined" && CSS.supports && CSS.supports("position-area", "block-end");
+    const positionFallback = () => {
+      if (supportsAnchor) return;
+      const tr = triggerBtn.getBoundingClientRect();
+      const mr = menuEl.getBoundingClientRect();
+      const pad = 8;
+      let left = tr.right - mr.width;
+      left = Math.max(pad, Math.min(left, window.innerWidth - mr.width - pad));
+      let top = tr.top - mr.height - pad;
+      if (top < pad) top = Math.min(window.innerHeight - mr.height - pad, tr.bottom + pad);
+      menuEl.style.left = `${Math.round(left)}px`;
+      menuEl.style.top = `${Math.round(top)}px`;
+    };
+    triggerBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (typeof menuEl.togglePopover === "function") {
+        try { menuEl.togglePopover({ source: triggerBtn }); } catch { menuEl.togglePopover(); }
+      } else {
+        const open = menuEl.style.display === "block";
+        menuEl.style.display = open ? "none" : "block";
+        triggerBtn.setAttribute("aria-expanded", String(!open));
+        if (!open) positionFallback();
+      }
+    });
+    menuEl.addEventListener("toggle", (e) => {
+      const open = e.newState === "open";
+      triggerBtn.setAttribute("aria-expanded", String(open));
+      if (open) positionFallback();
+      if (onToggle) onToggle(open);
+    });
+  }
+
+  setupOptionsPopover($("player-options-btn"), $("player-options-menu"), (open) => {
+    if (open) {
+      if (playerIdleTimer) clearTimeout(playerIdleTimer);
+      playerOverlay.classList.remove("controls-idle");
+    } else {
+      pokePlayerControls();
+    }
+  });
+  setupOptionsPopover($("dock-options-btn"), $("dock-options-menu"));
 
   // Controles del dock (expandido + minimizado)
   dockMinimizeBtn.onclick = () => setDockMinimized(true);

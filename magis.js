@@ -58,10 +58,12 @@ var crypto = require("crypto"),
        JELLYTV_SEED_URL=./credenciales/seeds.json
        JELLYTV_SEED_URL=https://raw.githubusercontent.com/.../seeds.json
      Si no se define, se mantiene la fuente pública histórica. */
+  DEFAULT_SEED_URL =
+    "https://raw.githubusercontent.com/cristianco7/XUPER-HYDRA-PORT-WEBOS/seeds/seeds.json",
   SEED_URL =
     process.env.JELLYTV_SEED_URL ||
     process.env.SEED_URL ||
-    "https://raw.githubusercontent.com/cristianco7/XUPER-HYDRA-PORT-WEBOS/seeds/seeds.json",
+    DEFAULT_SEED_URL,
   /* La caché del pool vive dentro del proyecto (.cache está ignorado por git)
      para sobrevivir también a un reinicio/reboot que limpie /tmp. */
   SEED_FILE =
@@ -88,7 +90,7 @@ var crypto = require("crypto"),
   /* Si la fuente devuelve exactamente el mismo pool y todas sus semillas ya
      fueron rechazadas, no se vuelve a descargar en cada petición. */
   SEED_UNCHANGED_COOLDOWN_MS = 6e4,
-  DEAD_SEED_MS = 216e5,
+  DEAD_SEED_MS = 9e5,
   GEO_BLOCKED = "portal100024",
   SESSION_DEAD = {
     aaa100027: 1,
@@ -777,8 +779,8 @@ var SESSION_FILE =
     process.env.JELLYTV_SESSION_CACHE ||
     path.join(__dirname, ".cache", "xuper-session.json"),
   LEGACY_SESSION_FILE = "/tmp/xuper-session.json",
-  SESSION_FILE_MS = 54e5,
-  SEED_SESSION_MAX_AGE_MS = 216e5;
+  SESSION_FILE_MS = 18e5,
+  SEED_SESSION_MAX_AGE_MS = 36e5;
 function saveStoredSession() {
   if (!session.userId || !session.userToken) return;
   var stored = {
@@ -1036,6 +1038,20 @@ function storeSeeds(e, replace) {
     seenIds = {},
     t = [],
     n = [];
+  if (replace && Array.isArray(e) && e.length) {
+    var deadChanged = !1;
+    for (var k = 0; k < e.length; k++) {
+      var inc = e[k];
+      if (!inc) continue;
+      var incId = seedIdentity(inc);
+      var incExp = "number" == typeof inc.exp && inc.exp > 0 ? inc.exp : 0;
+      if (incId && deadSeeds[incId] && (!incExp || 1e3 * incExp - r >= SEED_MIN_LIFE_MS)) {
+        delete deadSeeds[incId];
+        deadChanged = !0;
+      }
+    }
+    if (deadChanged) writeJsonSafe(SEED_DEAD_FILE, deadSeeds);
+  }
   for (var s = 0; s < combined.length; s++) {
     var a = combined[s];
     if (a && trim(a.userId) && trim(a.userToken)) {
@@ -1285,18 +1301,23 @@ function loadSeedSource(cb) {
   fetchSeedUrl(SEED_URL, cb);
 }
 
-function refreshSeeds(e) {
+function refreshSeeds(e, force) {
+  if ("boolean" == typeof e) {
+    force = e;
+    e = function () {};
+  }
   e = e || function () {};
   if (seedInflight) {
     seedWaiters.push(e);
     return;
   }
   var r = Date.now();
-  if (seedPool.length && seedsAt && r - seedsAt < SEED_REFRESH_COOLDOWN_MS)
+  if (!force && seedPool.length && seedsAt && r - seedsAt < SEED_REFRESH_COOLDOWN_MS)
     return e(null, !1);
-  if (lastSeedFailure && r - lastSeedFailure < SEED_FAILED_COOLDOWN_MS)
+  if (!force && lastSeedFailure && r - lastSeedFailure < SEED_FAILED_COOLDOWN_MS)
     return e(null, !1);
   if (
+    !force &&
     lastSeedUnchangedAt &&
     r - lastSeedUnchangedAt < SEED_UNCHANGED_COOLDOWN_MS &&
     usableSeeds().length === 0
@@ -1383,6 +1404,18 @@ function refreshSeeds(e) {
 
   var fetchConfiguredSource = function () {
     loadSeedSource(function (err, payload) {
+      if (!err && payload && countLiveSeeds(payload.seeds) > 0) {
+        return accept(payload);
+      }
+      if (SEED_URL !== DEFAULT_SEED_URL) {
+        console.log(
+          "[magis] fuente configurada sin credenciales vigentes, usando respaldo remoto..."
+        );
+        return fetchSeedUrl(DEFAULT_SEED_URL, function (fErr, fPayload) {
+          if (fErr) return n(err || fErr);
+          accept(fPayload);
+        });
+      }
       if (err) return n(err);
       accept(payload);
     });
@@ -1457,16 +1490,21 @@ function rescueSeed(e, r) {
           )
         );
   };
-  if (!!(
+  var hadRejectedSeeds = Object.keys(e).length > 0;
+  var live = usableSeeds();
+  var unTriedLive = live.filter(function (s) { return !e[seedIdentity(s)]; });
+  if (
+    !hadRejectedSeeds &&
     seedPool.length &&
     seedsAt &&
     t - seedsAt < SEED_POOL_FRESH_MS &&
-    usableSeeds().length >= SEED_LOW_POOL
-  ))
+    live.length >= SEED_LOW_POOL
+  )
     return n();
+  if (hadRejectedSeeds && unTriedLive.length > 0) return n();
   refreshSeeds(function () {
     n();
-  });
+  }, hadRejectedSeeds || live.length === 0);
 }
 function readJsonFileSafe(files) {
   for (var i = 0; i < files.length; i++) {
@@ -1571,7 +1609,7 @@ function readSeedCacheFiles(files) {
             "[magis] pool inicial de semillas actualizado: " + seedPool.length
           );
         }
-      });
+      }, usableSeeds().length < SEED_LOW_POOL);
     } catch (err) {}
   }, 300);
 

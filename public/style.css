@@ -208,12 +208,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
   width: 36px;
   height: 36px;
   border-radius: 12px;
-  background: linear-gradient(135deg, var(--md-primary) 0%, #6366f1 100%);
+  background: var(--md-primary);
   color: var(--md-on-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.34);
+  box-shadow: var(--md-elev-1);
   flex-shrink: 0;
 }
 .md-brand-mark .ms { font-size: 22px; }
@@ -649,13 +649,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
    ========================================================================= */
 .md-hero {
   position: relative;
-  margin: 10px 0 28px;
+  margin: 8px 0 26px;
   border-radius: var(--md-radius-xl);
   overflow: hidden;
-  min-height: 430px;
+  min-height: 390px;
   background: var(--md-surface-1);
   border: 1px solid var(--md-outline-variant);
-  box-shadow: var(--md-elev-3);
+  box-shadow: var(--md-elev-2);
   display: flex;
   align-items: flex-end;
   isolation: isolate;
@@ -666,19 +666,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
   inset: 0;
   background-size: cover;
   background-position: center 20%;
-  filter: brightness(0.68) saturate(1.1);
-  transform: scale(1.03);
-  transition: transform 0.8s var(--md-motion-decel), opacity 0.45s var(--md-motion);
+  filter: brightness(0.7) saturate(1.06);
+  transition: opacity 0.45s var(--md-motion);
 }
-.md-hero:hover .hero-bg { transform: scale(1.05); }
 
 .hero-grad {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(circle at 80% 25%, rgba(138, 180, 255, 0.14), transparent 52%),
-    linear-gradient(90deg, rgba(12, 15, 22, 0.96) 0%, rgba(12, 15, 22, 0.78) 44%, rgba(12, 15, 22, 0.18) 100%),
-    linear-gradient(0deg, rgba(12, 15, 22, 0.98) 0%, rgba(12, 15, 22, 0.35) 38%, transparent 64%);
+    linear-gradient(90deg, rgba(12, 15, 22, 0.95) 0%, rgba(12, 15, 22, 0.72) 45%, rgba(12, 15, 22, 0.14) 100%),
+    linear-gradient(0deg, rgba(12, 15, 22, 0.96) 0%, rgba(12, 15, 22, 0.28) 40%, transparent 68%);
 }
 
 .hero-content {
@@ -734,9 +731,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
   border: 1px solid rgba(255, 255, 255, 0.13);
   backdrop-filter: blur(10px);
   color: var(--md-on-surface);
-  padding: 5px 11px;
-  border-radius: var(--md-radius-sm);
-  font-size: 0.81rem;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 0.8rem;
   font-weight: 500;
 }
 .hero-meta-chip.score {
@@ -1175,10 +1172,18 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
   position: relative;
 }
 .md-card:hover, .md-card:focus-visible {
-  transform: translateY(-5px);
+  transform: translateY(-3px);
   background: var(--md-surface-2);
-  border-color: rgba(138, 180, 255, 0.52);
-  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(138, 180, 255, 0.16);
+  border-color: rgba(138, 180, 255, 0.45);
+  box-shadow: var(--md-elev-2);
+}
+
+button:focus-visible,
+[tabindex]:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
 }
 
 .md-card.card-unavailable { opacity: 0.74; border-style: dashed; }
@@ -1242,11 +1247,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
 }
 
 .card-fab {
-  width: 40px;
-  height: 40px;
-  border-radius: 13px;
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(27, 33, 48, 0.88);
+  background: rgba(27, 33, 48, 0.9);
   backdrop-filter: blur(10px);
   color: var(--md-on-surface);
   cursor: pointer;
@@ -1896,40 +1901,22 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
 .md-cast-mini-sub { font-size: 0.74rem; color: var(--md-success); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .md-cast-mini-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
-/* Animated Cast Equalizer */
-.cast-eq {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 14px;
+/* Static Cast Status Indicator */
+.cast-mini-icon {
+  font-size: 20px;
+  color: var(--md-success);
   flex-shrink: 0;
+  transition: opacity 0.2s ease;
 }
-.cast-eq i {
-  display: block;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--md-success);
-  height: 6px;
-  animation: eqBounce 0.95s ease-in-out infinite;
-}
-.cast-eq i:nth-child(2) { animation-delay: 0.2s; height: 12px; }
-.cast-eq i:nth-child(3) { animation-delay: 0.4s; height: 8px; }
-.cast-eq.paused i { animation: none; height: 4px !important; opacity: 0.5; }
-@keyframes eqBounce {
-  0%, 100% { height: 4px; }
-  50% { height: 14px; }
-}
+.cast-mini-icon.paused { opacity: 0.55; }
 
 .cast-live-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--md-success);
-  box-shadow: 0 0 10px var(--md-success);
   flex-shrink: 0;
-  animation: pulseDot 2s infinite;
 }
-@keyframes pulseDot { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.8); } }
 
 .cast-dock-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .cast-dock-info { display: flex; align-items: center; gap: 12px; min-width: 220px; flex: 1; }
@@ -2080,8 +2067,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
   .md-snackbar { left: 14px; bottom: calc(var(--bottom-nav-h) + 16px); }
 }
 
+@media (hover: none) {
+  .card-hover-actions { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  html { scroll-behavior: auto; }
+  .skeleton-poster,
+  .skeleton-line,
+  .md-linear-bar { animation: none; }
+  .md-spinner { animation-duration: 3s; }
+  .md-card:hover,
+  .platform-tile:hover,
+  .ep-card-wrap:hover { transform: none; }
 }
 
 /* =========================================================================
@@ -2106,52 +2104,139 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
   scrollbar-width: thin;
 }
 .resume-card {
-  flex: 0 0 min(360px, 86vw);
+  flex: 0 0 min(310px, 82vw);
   display: flex;
+  align-items: center;
   gap: 12px;
   padding: 10px;
   background: var(--md-surface-1);
   border: 1px solid var(--md-outline-variant);
   border-radius: var(--md-radius-lg);
   box-shadow: var(--md-elev-1);
+  cursor: pointer;
+  transition: background 0.16s var(--md-motion), border-color 0.16s var(--md-motion);
 }
+.resume-card:hover { background: var(--md-surface-2); border-color: var(--md-outline); }
 .resume-poster {
-  width: 66px;
-  height: 98px;
+  width: 58px;
+  height: 86px;
   border-radius: 10px;
   object-fit: cover;
   background: var(--md-surface-2);
   flex-shrink: 0;
   border: 1px solid var(--md-outline-variant);
 }
-.resume-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.resume-title { font-weight: 700; font-size: 0.92rem; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.resume-sub { font-size: 0.76rem; color: var(--md-on-surface-variant); }
-.resume-upnext {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 0.7rem;
-  font-weight: 700;
-  color: var(--md-primary);
-  background: rgba(138, 180, 255, 0.12);
-  border: 1px solid rgba(138, 180, 255, 0.28);
-  padding: 2px 7px;
-  border-radius: 999px;
-  width: fit-content;
-  max-width: 100%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.resume-upnext .ms { font-size: 13px; }
-.resume-progress { height: 5px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); overflow: hidden; margin-top: 2px; }
-.resume-progress > i { display: block; height: 100%; background: linear-gradient(90deg, var(--md-primary), var(--md-tertiary)); border-radius: 999px; }
+.resume-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.resume-title { font-weight: 700; font-size: 0.9rem; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.resume-sub { font-size: 0.75rem; color: var(--md-on-surface-variant); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.resume-progress { height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); overflow: hidden; margin-top: 2px; }
+.resume-progress > i { display: block; height: 100%; background: var(--md-primary); border-radius: 999px; }
 .resume-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 .resume-actions .md-filled-btn,
-.resume-actions .md-tonal-btn,
-.resume-actions .md-outlined-btn { padding: 6px 11px; font-size: 0.76rem; }
+.resume-actions .md-tonal-btn { padding: 5px 11px; font-size: 0.75rem; }
 .resume-actions .ms { font-size: 16px; }
+
+/* =========================================================================
+   MATERIAL 3 OPTIONS POPOVER MENU (PLAYER & CAST DOCK)
+   ========================================================================= */
+.md-options-popover {
+  margin: 0;
+  padding: 6px;
+  min-width: 248px;
+  max-width: min(320px, calc(100vw - 24px));
+  background: var(--md-surface-2);
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-lg);
+  box-shadow: var(--md-elev-3);
+  z-index: 120;
+}
+@supports (position-area: block-end) {
+  .md-options-popover {
+    position-area: block-start span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    inset: auto;
+    margin-block: 8px;
+  }
+}
+@supports not (position-area: block-end) {
+  .md-options-popover {
+    position: fixed;
+    inset: auto;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .md-options-popover {
+    opacity: 0;
+    translate: 0 4px;
+    transition: opacity, translate, display, overlay;
+    transition-duration: 0.14s;
+    transition-behavior: allow-discrete;
+  }
+  .md-options-popover:popover-open {
+    opacity: 1;
+    translate: 0 0;
+    transition-duration: 0.1s;
+    @starting-style { opacity: 0; translate: 0 4px; }
+  }
+}
+.md-options-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.md-options-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  color: var(--md-on-surface);
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.md-options-row:hover { background: var(--md-state-hover); }
+.md-options-row .ms { font-size: 18px; color: var(--md-on-surface-variant); flex-shrink: 0; }
+.md-options-label { flex: 1; font-weight: 500; white-space: nowrap; }
+.md-options-row select {
+  background: var(--md-surface-3);
+  color: var(--md-on-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: 8px;
+  padding: 4px 8px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  max-width: 135px;
+  cursor: pointer;
+}
+.md-options-row select option { background: var(--md-surface-2); color: var(--md-on-surface); }
+.md-menu-action-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--md-on-surface);
+  font-size: 0.84rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.md-menu-action-btn:hover { background: var(--md-state-hover); }
+.md-menu-action-btn .ms { font-size: 18px; color: var(--md-on-surface-variant); }
+.md-menu-action-btn.autonext-on { color: var(--md-primary); background: var(--md-primary-container); }
+.md-menu-action-btn.autonext-on .ms { color: var(--md-primary); }
+.md-options-meta {
+  padding: 6px 10px 4px;
+  font-size: 0.72rem;
+  color: var(--md-on-surface-muted);
+  border-top: 1px solid var(--md-outline-variant);
+  margin-top: 4px;
+}
+.md-options-meta:empty { display: none; }
 
 /* =========================================================================
    UNIFIED COMBINABLE FILTER BAR (GENRE / YEAR / ORDER + CHIPS)
