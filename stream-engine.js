@@ -2,9 +2,10 @@
 
 /**
  * Motor profesional de Streaming y Transcodificación para JellyTV:
- *  - Inspección rápida con ffprobe (códec real, 10-bit, resolución, duración, pistas de audio)
- *  - Motor HLS unificado (Direct Copy H.264 / VA-API HW H.264 / CPU libx264) con escritura atómica
- *    (+temp_file), Content-Length exacto, HTTP Range y HEAD para Web (hls.js), Google TV y Roku
+ *  - Inspección completa con ffprobe (códec, perfil, 10-bit, HDR, resolución, pistas de audio)
+ *  - Decisiones independientes de Video y Audio (Direct Copy por pista cuando es compatible)
+ *  - Pipeline VA-API completo en GPU (decode + scale/tonemap + encode) con fallbacks seguros
+ *  - Scheduler HLS Just-in-Time (generación por ventanas bajo demanda, cero transcodificación ociosa)
  *  - Motor MPEG-TS optimizado para Samsung Smart TV / DLNA
  *  - Fallback fMP4 progresivo para navegadores sin MSE
  */
@@ -24,13 +25,30 @@ var HAS_FFPROBE = fs.existsSync("/usr/bin/ffprobe") || fs.existsSync("/usr/local
 var HLS_ROOT = "/tmp/jellytv-hls";
 var DLNA_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 
+// Parámetros del scheduler JIT HLS (segmentos de 4s, arranque rápido, ventana acotada)
+var HLS_SEGMENT_SECONDS = 4;
+var HLS_INITIAL_CHUNK_SEC = 20;   // 5 segmentos iniciales (~20s)
+var HLS_CHUNK_SEC = 32;           // 8 segmentos por ventana bajo demanda
+var HLS_TARGET_AHEAD_SEC = 36;    // Mantener ~36s adelantados respecto a la reproducción
+var HLS_REFILL_THRESHOLD_SEC = 14; // Reponer cuando el colchón baje de 14s
+
+var VAAPI_HW_DECODE_CODECS = {
+  h264: true,
+  hevc: true,
+  vp9: true,
+  av1: true,
+  mpeg2video: true,
+  vc1: true,
+  vp8: true,
+};
+
 var probeCache = {};
 var PROBE_TTL = 20 * 60 * 1000;
 
-var hlsSessions = {}; // hlsId -> session
-var ownerToHls = {};  // ownerKey ("web:<sid>" | "cast") -> hlsId
+var hlsSessions = {};     // hlsId -> session
+var ownerToHls = {};      // ownerKey ("web:<sid>" | "cast") -> hlsId
 var pendingOwnerHls = {}; // ownerKey -> { abort: fn }
-var activeWebMp4 = {}; // sid -> ChildProcess
+var activeWebMp4 = {};    // sid -> ChildProcess
 var activeDlnaFf = null;
 
 function rmDirSafe(dirPath) {
@@ -99,7 +117,7 @@ function pickMatchingSubtitle(subs, preferredLang) {
 }
 
 // ============================================================================
-// 1. FFPROBE RÁPIDO (detecta códecs reales, 10-bit, resolución y pistas audio)
+// 1. FFPROBE RÁPIDO (códec real, 10-bit, HDR, resolución y pistas de audio)
 // ============================================================================
 function probeStream(inputUrl, cb) {
   if (!HAS_FFPROBE || !inputUrl) return cb(null, null);
@@ -160,15 +178,18 @@ function probeStream(inputUrl, cb) {
           var tags = a.tags || {};
           var lang = tags.language || tags.LANGUAGE || "";
           var title = tags.title || tags.handler_name || "";
-          var ch = a.channels >= 6 ? " 5.1" : a.channels === 2 ? " 2.0" : "";
+          var chNum = Number(a.channels) || 2;
+          var ch = chNum >= 6 ? " 5.1" : chNum === 2 ? " 2.0" : "";
           var baseLabel = title && !/^soundhandler$/i.test(title)
             ? title
             : langLabel(lang || ("Pista " + (idx + 1)));
           return {
             index: idx,
             code: lang || ("a" + idx),
-            codec: a.codec_name || "",
-            channels: a.channels || 2,
+            codec: String(a.codec_name || "").toLowerCase(),
+            profile: String(a.profile || ""),
+            channels: chNum,
+            sampleRate: Number(a.sample_rate) || 0,
             label: baseLabel + ch,
           };
         });
@@ -176,10 +197,17 @@ function probeStream(inputUrl, cb) {
       var vDur = v && Number(v.duration);
       var duration = fmtDur > 0 && isFinite(fmtDur) ? Math.floor(fmtDur) : (vDur > 0 && isFinite(vDur) ? Math.floor(vDur) : 0);
       var pixFmt = String((v && v.pix_fmt) || "");
+      var colorTransfer = String((v && v.color_transfer) || "").toLowerCase();
+      var colorPrimaries = String((v && v.color_primaries) || "").toLowerCase();
+      var isHdr = colorTransfer === "smpte2084" || colorTransfer === "arib-std-b67" || colorPrimaries === "bt2020";
       var info = {
         videoCodec: String((v && v.codec_name) || "").toLowerCase(),
+        videoProfile: String((v && v.profile) || ""),
         pixFmt: pixFmt,
         is10Bit: /10le|10be|p010|12le/i.test(pixFmt),
+        isHdr: isHdr,
+        colorTransfer: colorTransfer,
+        colorPrimaries: colorPrimaries,
         width: (v && Number(v.width)) || 0,
         height: (v && Number(v.height)) || 0,
         duration: duration,
@@ -192,25 +220,51 @@ function probeStream(inputUrl, cb) {
   });
 }
 
+// ============================================================================
+// 2. DECISIONES INDEPENDIENTES DE VIDEO Y AUDIO + PLANES VA-API / CPU
+// ============================================================================
 function canDirectCopy(entry, maxHeight) {
   if (maxHeight && Number(maxHeight) > 0) {
     if (!entry.height || entry.height > Number(maxHeight)) return false;
   }
-  if (entry.is10Bit) return false;
+  if (entry.is10Bit || entry.isHdr) return false;
   if (entry.videoCodec) {
     return entry.videoCodec === "h264";
   }
   return !entry.isHevc;
 }
 
+function canDirectCopyAudio(entry, audioIdx) {
+  var tracks = entry && Array.isArray(entry.audioTracks) ? entry.audioTracks : [];
+  var track = tracks[Math.max(0, Number(audioIdx) || 0)];
+  if (!track || !track.codec) return false;
+  if (track.codec !== "aac") return false;
+  if (!track.channels || track.channels > 2) return false;
+  if (track.sampleRate && (track.sampleRate < 22050 || track.sampleRate > 48000)) return false;
+  return true;
+}
+
 function buildPlans(entry, opts) {
   var maxHeight = Number(opts && opts.maxHeight) || 0;
   var forceTranscode = !!(opts && opts.forceTranscode);
   var allowCopy = !forceTranscode && canDirectCopy(entry, maxHeight);
+  var codec = String((entry && entry.videoCodec) || "").toLowerCase();
+  var canHwDecode = HAS_VAAPI && (!codec || !!VAAPI_HW_DECODE_CODECS[codec]);
   var plans = [];
-  if (allowCopy) plans.push({ transcode: false, useVaapi: false, maxHeight: 0 });
-  if (HAS_VAAPI) plans.push({ transcode: true, useVaapi: true, maxHeight: maxHeight });
-  plans.push({ transcode: true, useVaapi: false, maxHeight: maxHeight });
+
+  if (allowCopy) {
+    plans.push({ transcode: false, useVaapi: false, hwDecode: false, tonemap: false, maxHeight: 0 });
+  }
+  if (HAS_VAAPI) {
+    if (canHwDecode) {
+      if (entry && entry.isHdr) {
+        plans.push({ transcode: true, useVaapi: true, hwDecode: true, tonemap: true, maxHeight: maxHeight });
+      }
+      plans.push({ transcode: true, useVaapi: true, hwDecode: true, tonemap: false, maxHeight: maxHeight });
+    }
+    plans.push({ transcode: true, useVaapi: true, hwDecode: false, tonemap: false, maxHeight: maxHeight });
+  }
+  plans.push({ transcode: true, useVaapi: false, hwDecode: false, tonemap: false, maxHeight: maxHeight });
   return plans;
 }
 
@@ -229,16 +283,20 @@ function pushCommonInputArgs(args, inputUrl, opts) {
     if (/^https:/i.test(inputUrl)) args.push("-tls_verify", "0");
   }
   if (opts.useVaapi) {
-    args.push("-vaapi_device", "/dev/dri/renderD128");
+    args.push("-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-filter_hw_device", "va");
+    if (opts.hwDecode) {
+      args.push("-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi");
+    }
   }
   if (opts.start > 0) {
     args.push("-ss", String(opts.start));
   }
   args.push("-i", inputUrl);
+  if (opts.duration > 0) {
+    args.push("-t", String(opts.duration));
+  }
   args.push("-map", "0:v:0", "-map", "0:a:" + Math.max(0, opts.audio || 0) + "?");
 }
-
-var HLS_SEGMENT_SECONDS = 4;
 
 function resolveVideoBitrate(effectiveHeight) {
   var h = Number(effectiveHeight) || 0;
@@ -251,7 +309,6 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   if (!plan.transcode) {
     args.push("-c:v", "copy");
     if (forTsOrHls) {
-      // Asegura Annex-B limpio cuando el origen viene en MP4/MKV AVCC
       args.push("-bsf:v", "h264_mp4toannexb");
     }
     return;
@@ -260,12 +317,31 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   var effectiveH = maxH > 0 ? maxH : (entry && Number(entry.height)) || 0;
   var br = resolveVideoBitrate(effectiveH);
   var keyframeExpr = "expr:gte(t,n_forced*" + HLS_SEGMENT_SECONDS + ")";
+
   if (plan.useVaapi) {
-    var vf = maxH > 0
-      ? "format=nv12,hwupload,scale_vaapi=w=-2:h=" + maxH
-      : "format=nv12,hwupload";
+    var vfParts = [];
+    if (plan.hwDecode) {
+      if (plan.tonemap) {
+        if (maxH > 0) vfParts.push("scale_vaapi=w=-2:h=" + maxH);
+        vfParts.push("tonemap_vaapi=format=nv12");
+      } else if (maxH > 0) {
+        vfParts.push("scale_vaapi=w=-2:h=" + maxH + ":format=nv12");
+      } else if (entry && (entry.is10Bit || entry.isHdr)) {
+        vfParts.push("scale_vaapi=format=nv12");
+      } else {
+        vfParts.push("scale_vaapi=format=nv12");
+      }
+    } else {
+      var uploadFmt = entry && entry.is10Bit ? "p010" : "nv12";
+      vfParts.push("format=" + uploadFmt, "hwupload");
+      if (maxH > 0) {
+        vfParts.push("scale_vaapi=w=-2:h=" + maxH + ":format=nv12");
+      } else if (uploadFmt !== "nv12") {
+        vfParts.push("scale_vaapi=format=nv12");
+      }
+    }
+    if (vfParts.length) args.push("-vf", vfParts.join(","));
     args.push(
-      "-vf", vf,
       "-c:v", "h264_vaapi",
       "-profile:v", "main",
       "-level", "41",
@@ -285,6 +361,7 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
       args.push("-pix_fmt", "yuv420p");
     }
     args.push(
+      "-threads", "2",
       "-c:v", "libx264",
       "-preset", "veryfast",
       "-crf", "22",
@@ -300,30 +377,111 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   }
 }
 
-function pushAudioEncodeArgs(args) {
+function pushAudioEncodeArgs(args, entry, audioIdx, videoCopied) {
+  if (canDirectCopyAudio(entry, audioIdx)) {
+    args.push("-c:a", "copy", "-max_muxing_queue_size", "2048");
+    return false;
+  }
+  var aresample = videoCopied
+    ? "aresample=async=1:min_hard_comp=0.100000"
+    : "aresample=async=1:min_hard_comp=0.100000:first_pts=0";
   args.push(
-    "-af", "aresample=async=1:min_hard_comp=0.100000:first_pts=0",
+    "-af", aresample,
     "-c:a", "aac",
     "-ac", "2",
     "-b:a", "192k",
     "-ar", "48000",
     "-max_muxing_queue_size", "2048"
   );
+  return true;
+}
+
+function formatPlanLabel(plan, audioCopied) {
+  var videoLabel = plan.transcode
+    ? (plan.useVaapi ? (plan.hwDecode ? "VA-API HW" : "VA-API") : "CPU H.264") +
+      (plan.maxHeight ? " " + plan.maxHeight + "p" : "")
+    : "Direct Copy";
+  return audioCopied ? videoLabel + " + AAC Copy" : videoLabel;
 }
 
 // ============================================================================
-// 2. MOTOR HLS UNIFICADO (Web hls.js + Google TV + Roku)
+// 3. MOTOR HLS CON SCHEDULER JUST-IN-TIME (VENTANAS BAJO DEMANDA)
 // ============================================================================
+function writeFileAtomic(targetPath, content) {
+  var tmpPath = targetPath + ".tmp";
+  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function parseMiniPlaylist(m3u8Text) {
+  var lines = String(m3u8Text || "").split(/\r?\n/);
+  var out = [];
+  var pendingDur = 0;
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line) continue;
+    if (line.indexOf("#EXTINF:") === 0) {
+      pendingDur = parseFloat(line.slice(8)) || HLS_SEGMENT_SECONDS;
+    } else if (line.charAt(0) !== "#") {
+      if (pendingDur > 0) {
+        out.push({ filename: line, duration: pendingDur });
+        pendingDur = 0;
+      }
+    }
+  }
+  return {
+    segments: out,
+    ended: /#EXT-X-ENDLIST/.test(m3u8Text),
+  };
+}
+
+function writeMasterSessionPlaylist(sess) {
+  if (!sess || sess.closed) return;
+  var maxDur = HLS_SEGMENT_SECONDS;
+  for (var i = 0; i < sess.segments.length; i++) {
+    if (sess.segments[i].duration > maxDur) maxDur = sess.segments[i].duration;
+  }
+  var lines = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    "#EXT-X-TARGETDURATION:" + Math.max(1, Math.ceil(maxDur)),
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:EVENT",
+  ];
+  for (var j = 0; j < sess.segments.length; j++) {
+    var seg = sess.segments[j];
+    if (seg.discontinuity) lines.push("#EXT-X-DISCONTINUITY");
+    lines.push("#EXTINF:" + seg.duration.toFixed(6) + ",");
+    lines.push(seg.filename);
+  }
+  if (sess.endedCleanly) lines.push("#EXT-X-ENDLIST");
+  try {
+    writeFileAtomic(path.join(sess.hlsDir, "index.m3u8"), lines.join("\n") + "\n");
+  } catch (e) {}
+}
+
+function abortChunk(chunk) {
+  if (!chunk || chunk.aborted) return;
+  chunk.aborted = true;
+  if (chunk.pollTimer) { clearInterval(chunk.pollTimer); chunk.pollTimer = null; }
+  if (chunk.ff) {
+    try { chunk.ff.kill("SIGKILL"); } catch (e) {}
+    chunk.ff = null;
+  }
+  rmDirSafe(chunk.chunkDir);
+}
+
 function stopHlsSession(hlsId) {
   var sess = hlsSessions[hlsId];
   if (!sess) return;
+  sess.closed = true;
   delete hlsSessions[hlsId];
   if (sess.ownerKey && ownerToHls[sess.ownerKey] === hlsId) {
     delete ownerToHls[sess.ownerKey];
   }
-  if (sess.ff) {
-    try { sess.ff.kill("SIGKILL"); } catch (e) {}
-    sess.ff = null;
+  if (sess.chunkInFlight) {
+    abortChunk(sess.chunkInFlight);
+    sess.chunkInFlight = null;
   }
   rmDirSafe(sess.hlsDir);
 }
@@ -341,18 +499,194 @@ function stopOwnerHls(ownerKey) {
 
 function getTranscodedDuration(hlsId) {
   var sess = hlsSessions[hlsId];
-  if (!sess || !sess.hlsDir) return 0;
+  if (!sess) return 0;
+  return Math.floor(sess.generatedDuration || 0);
+}
+
+function ingestChunkSegments(sess, chunk) {
+  var m3u8Path = path.join(chunk.chunkDir, "chunk.m3u8");
+  if (!fs.existsSync(m3u8Path)) return { added: 0, ended: false };
+  var parsed;
   try {
-    var txt = fs.readFileSync(path.join(sess.hlsDir, "index.m3u8"), "utf8");
-    var total = 0;
-    var re = /#EXTINF:([0-9.]+)/g;
-    var m;
-    while ((m = re.exec(txt)) !== null) {
-      total += parseFloat(m[1]) || 0;
-    }
-    return Math.floor(total);
+    parsed = parseMiniPlaylist(fs.readFileSync(m3u8Path, "utf8"));
   } catch (e) {
-    return 0;
+    return { added: 0, ended: false };
+  }
+  var added = 0;
+  while (chunk.publishedCount < parsed.segments.length) {
+    var segInfo = parsed.segments[chunk.publishedCount];
+    var srcSeg = path.join(chunk.chunkDir, segInfo.filename);
+    if (!fs.existsSync(srcSeg)) break;
+    var globalName = "seg_" + String(sess.nextSegIndex).padStart(5, "0") + ".ts";
+    var dstSeg = path.join(sess.hlsDir, globalName);
+    try {
+      fs.renameSync(srcSeg, dstSeg);
+    } catch (e) {
+      break;
+    }
+    var isChunkBoundary = sess.nextSegIndex > 0 && chunk.publishedCount === 0;
+    sess.segments.push({
+      index: sess.nextSegIndex,
+      filename: globalName,
+      duration: segInfo.duration,
+      discontinuity: isChunkBoundary,
+    });
+    sess.nextSegIndex += 1;
+    sess.generatedDuration += segInfo.duration;
+    chunk.publishedCount += 1;
+    chunk.chunkPublishedDur += segInfo.duration;
+    added += 1;
+  }
+  if (added > 0) writeMasterSessionPlaylist(sess);
+  return { added: added, ended: parsed.ended };
+}
+
+function scheduleNextChunk(sess, onReady) {
+  if (!sess || sess.closed || sess.endedCleanly || sess.chunkInFlight) return;
+  var chunkStart = sess.startOffset + sess.generatedDuration;
+  if (sess.entry.duration > 0 && chunkStart >= sess.entry.duration - 0.5) {
+    sess.endedCleanly = true;
+    writeMasterSessionPlaylist(sess);
+    if (typeof sess.onEndedCleanly === "function") sess.onEndedCleanly(sess.hlsId);
+    if (onReady) onReady(null, true);
+    return;
+  }
+
+  var plan = sess.plans[sess.planIdx];
+  var isInitial = sess.nextSegIndex === 0;
+  var useContinuous = !plan.transcode || sess.ownerKey === "cast" || !!sess.opts.continuous;
+  var chunkDur = useContinuous ? 0 : (isInitial ? HLS_INITIAL_CHUNK_SEC : HLS_CHUNK_SEC);
+  var chunkSeq = sess.chunkSeq++;
+  var chunkDir = path.join(sess.hlsDir, "chunk_" + chunkSeq);
+  try {
+    fs.mkdirSync(chunkDir, { recursive: true });
+  } catch (e) {
+    if (onReady) onReady(e);
+    return;
+  }
+
+  var args = [];
+  pushCommonInputArgs(args, sess.entry.proxyPath, {
+    useVaapi: plan.useVaapi,
+    hwDecode: plan.hwDecode,
+    start: chunkStart,
+    duration: chunkDur,
+    audio: sess.opts.audio || 0,
+  });
+  pushVideoEncodeArgs(args, plan, true, sess.entry);
+  var reencodedAudio = pushAudioEncodeArgs(args, sess.entry, sess.opts.audio || 0, !plan.transcode);
+  args.push(
+    "-avoid_negative_ts", "make_zero",
+    "-f", "hls",
+    "-hls_time", String(HLS_SEGMENT_SECONDS),
+    "-hls_list_size", "0",
+    "-hls_playlist_type", "event",
+    "-hls_flags", "independent_segments+temp_file",
+    "-muxdelay", "0",
+    "-muxpreload", "0",
+    "-hls_segment_filename", path.join(chunkDir, "c_%05d.ts"),
+    path.join(chunkDir, "chunk.m3u8")
+  );
+
+  sess.modeLabel = formatPlanLabel(plan, !reencodedAudio);
+  if (isInitial) {
+    console.log("[hls] " + sess.modeLabel + (useContinuous ? " [continuo]" : " [JIT]") +
+      " id=" + sess.hlsId + " owner=" + (sess.ownerKey || "anon") +
+      " audio=" + (sess.opts.audio || 0) + (chunkStart > 0 ? " start=" + Math.floor(chunkStart) + "s" : ""));
+  }
+
+  var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
+  var chunk = {
+    ff: ff,
+    chunkDir: chunkDir,
+    publishedCount: 0,
+    chunkPublishedDur: 0,
+    aborted: false,
+    pollTimer: null,
+  };
+  sess.chunkInFlight = chunk;
+
+  var readyNotified = !onReady;
+  var firstSegAt = 0;
+  var deadline = Date.now() + 22000;
+
+  function notifyReady(err, ended) {
+    if (readyNotified) return;
+    readyNotified = true;
+    if (onReady) onReady(err, ended);
+  }
+
+  ff.stderr.on("data", function (c) {
+    var line = String(c || "").trim();
+    if (line && !/deprecated pixel format|Skipping NAL unit/i.test(line)) {
+      console.log("[hls/ff]", line.slice(0, 200));
+    }
+  });
+
+  chunk.pollTimer = setInterval(function () {
+    if (chunk.aborted || sess.closed) return;
+    var res = ingestChunkSegments(sess, chunk);
+    if (isInitial && sess.segments.length > 0) {
+      if (!firstSegAt) firstSegAt = Date.now();
+      if (sess.segments.length >= 2 || res.ended || Date.now() - firstSegAt > 2500) {
+        notifyReady(null, false);
+      }
+    }
+    if (!readyNotified && Date.now() > deadline) {
+      abortChunk(chunk);
+      if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
+      notifyReady(new Error("Timeout iniciando chunk HLS"));
+    }
+  }, 150);
+
+  ff.on("error", function (err) {
+    if (chunk.aborted) return;
+    if (chunk.pollTimer) { clearInterval(chunk.pollTimer); chunk.pollTimer = null; }
+    if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
+    rmDirSafe(chunk.chunkDir);
+    notifyReady(err || new Error("Error ejecutando ffmpeg"));
+  });
+
+  ff.on("close", function (code) {
+    if (chunk.aborted) return;
+    if (chunk.pollTimer) { clearInterval(chunk.pollTimer); chunk.pollTimer = null; }
+    ingestChunkSegments(sess, chunk);
+    if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
+    rmDirSafe(chunk.chunkDir);
+
+    if (sess.closed) return;
+    if (code === 0) {
+      var reachedEof = useContinuous ||
+        chunk.publishedCount === 0 ||
+        (sess.entry.duration > 0 && sess.startOffset + sess.generatedDuration >= sess.entry.duration - 2.5) ||
+        (!sess.entry.duration && chunk.chunkPublishedDur < chunkDur * 0.4);
+      if (reachedEof) {
+        sess.endedCleanly = true;
+        writeMasterSessionPlaylist(sess);
+        if (typeof sess.onEndedCleanly === "function") sess.onEndedCleanly(sess.hlsId);
+      }
+      notifyReady(null, sess.endedCleanly);
+      if (!sess.endedCleanly) maybeScheduleMore(sess);
+      return;
+    }
+
+    if (!readyNotified) {
+      return notifyReady(new Error("ffmpeg finalizó con código " + code));
+    }
+    // Si falló un chunk posterior y hay plan de respaldo, degradar al siguiente plan
+    if (sess.planIdx + 1 < sess.plans.length) {
+      sess.planIdx += 1;
+      scheduleNextChunk(sess);
+    }
+  });
+}
+
+function maybeScheduleMore(sess) {
+  if (!sess || sess.closed || sess.endedCleanly || sess.chunkInFlight) return;
+  var playbackSec = Math.max(0, sess.lastRequestedSegIdx * HLS_SEGMENT_SECONDS);
+  var aheadSec = sess.generatedDuration - playbackSec;
+  if (aheadSec < HLS_REFILL_THRESHOLD_SEC && aheadSec < HLS_TARGET_AHEAD_SEC) {
+    scheduleNextChunk(sess);
   }
 }
 
@@ -371,24 +705,48 @@ function startHlsSession(entry, opts, cb) {
   var plans = buildPlans(entry, opts);
   var aborted = false;
   var cbCalled = false;
-  var activeFf = null;
-  var activePollTimer = null;
 
-  function finishCb(err, sess) {
+  var sess = {
+    hlsId: hlsId,
+    ownerKey: ownerKey,
+    hlsDir: outDir,
+    entry: entry,
+    opts: opts || {},
+    plans: plans,
+    planIdx: 0,
+    modeLabel: "",
+    startOffset: Math.max(0, Number(opts && opts.start) || 0),
+    segments: [],
+    nextSegIndex: 0,
+    generatedDuration: 0,
+    lastRequestedSegIdx: 0,
+    chunkSeq: 0,
+    chunkInFlight: null,
+    createdAt: Date.now(),
+    lastAccessAt: Date.now(),
+    endedCleanly: false,
+    closed: false,
+    onEndedCleanly: opts && opts.onEndedCleanly,
+  };
+
+  function finishCb(err, readySess) {
     if (cbCalled) return;
     cbCalled = true;
     if (ownerKey && pendingOwnerHls[ownerKey] === pendingHandle) {
       delete pendingOwnerHls[ownerKey];
     }
-    cb(err, sess);
+    cb(err, readySess);
   }
 
   var pendingHandle = {
     abort: function () {
       if (aborted) return;
       aborted = true;
-      if (activePollTimer) { clearInterval(activePollTimer); activePollTimer = null; }
-      if (activeFf) { try { activeFf.kill("SIGKILL"); } catch (e) {} activeFf = null; }
+      sess.closed = true;
+      if (sess.chunkInFlight) {
+        abortChunk(sess.chunkInFlight);
+        sess.chunkInFlight = null;
+      }
       rmDirSafe(outDir);
       finishCb(new Error("Sesión cancelada"));
     },
@@ -396,7 +754,7 @@ function startHlsSession(entry, opts, cb) {
   if (ownerKey) pendingOwnerHls[ownerKey] = pendingHandle;
 
   function tryPlan(idx) {
-    if (aborted) {
+    if (aborted || sess.closed) {
       rmDirSafe(outDir);
       return finishCb(new Error("Sesión cancelada"));
     }
@@ -404,142 +762,32 @@ function startHlsSession(entry, opts, cb) {
       rmDirSafe(outDir);
       return finishCb(new Error("No se pudo iniciar la transmisión HLS"));
     }
-    var plan = plans[idx];
-    var m3u8Path = path.join(outDir, "index.m3u8");
-    var args = [];
-    pushCommonInputArgs(args, entry.proxyPath, {
-      useVaapi: plan.useVaapi,
-      start: opts.start || 0,
-      audio: opts.audio || 0,
-    });
-    pushVideoEncodeArgs(args, plan, true, entry);
-    pushAudioEncodeArgs(args);
-    args.push(
-      "-f", "hls",
-      "-hls_time", String(HLS_SEGMENT_SECONDS),
-      "-hls_list_size", "0",
-      "-hls_playlist_type", "event",
-      "-hls_flags", "independent_segments+temp_file",
-      "-muxdelay", "0",
-      "-muxpreload", "0",
-      "-hls_segment_filename", path.join(outDir, "seg_%05d.ts"),
-      m3u8Path
-    );
+    sess.planIdx = idx;
+    sess.segments = [];
+    sess.nextSegIndex = 0;
+    sess.generatedDuration = 0;
+    sess.endedCleanly = false;
 
-    var modeLabel = plan.transcode
-      ? (plan.useVaapi ? "VA-API H.264" : "CPU H.264") + (plan.maxHeight ? " " + plan.maxHeight + "p" : "")
-      : "Direct Copy";
-    console.log("[hls] " + modeLabel + " id=" + hlsId + " owner=" + (ownerKey || "anon") +
-      " audio=" + (opts.audio || 0) + (opts.start > 0 ? " start=" + opts.start + "s" : ""));
-
-    var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
-    activeFf = ff;
-    var settled = false;
-    var firstSegAt = 0;
-    var deadline = Date.now() + 22000;
-
-    function resolveReadySession(endedCleanly) {
-      if (settled) return;
-      settled = true;
-      clearInterval(pollTimer);
-      if (activePollTimer === pollTimer) activePollTimer = null;
-      if (aborted) {
-        try { ff.kill("SIGKILL"); } catch (e) {}
+    scheduleNextChunk(sess, function (err) {
+      if (aborted || sess.closed) {
         rmDirSafe(outDir);
         return finishCb(new Error("Sesión cancelada"));
       }
-      var sess = {
-        hlsId: hlsId,
-        ownerKey: ownerKey,
-        hlsDir: outDir,
-        ff: endedCleanly ? null : ff,
-        modeLabel: modeLabel,
-        startOffset: opts.start || 0,
-        createdAt: Date.now(),
-        lastAccessAt: Date.now(),
-        endedCleanly: !!endedCleanly,
-      };
-      hlsSessions[hlsId] = sess;
-      if (ownerKey) ownerToHls[ownerKey] = hlsId;
-      if (endedCleanly && typeof opts.onEndedCleanly === "function") opts.onEndedCleanly(hlsId);
-      return finishCb(null, sess);
-    }
-
-    ff.stderr.on("data", function (c) {
-      var line = String(c || "").trim();
-      if (line && !/deprecated pixel format|Skipping NAL unit/i.test(line)) {
-        console.log("[hls/ff]", line.slice(0, 200));
-      }
-    });
-
-    var pollTimer = setInterval(function () {
-      if (settled || aborted) return;
-      try {
-        if (fs.existsSync(m3u8Path)) {
-          var content = fs.readFileSync(m3u8Path, "utf8");
-          if (/seg_00000\.ts/.test(content)) {
-            if (!firstSegAt) firstSegAt = Date.now();
-            // Esperar 2 segmentos (~8s) para que Google TV no arranque seco; tope 2.5s extra si el origen va lento
-            if (/seg_00001\.ts/.test(content) || /#EXT-X-ENDLIST/.test(content) || Date.now() - firstSegAt > 2500) {
-              return resolveReadySession(/#EXT-X-ENDLIST/.test(content));
-            }
-          }
+      if (err || sess.segments.length === 0) {
+        if (sess.chunkInFlight) {
+          abortChunk(sess.chunkInFlight);
+          sess.chunkInFlight = null;
         }
-      } catch (e) {}
-      if (Date.now() > deadline) {
-        settled = true;
-        clearInterval(pollTimer);
-        if (activePollTimer === pollTimer) activePollTimer = null;
-        try { ff.kill("SIGKILL"); } catch (e) {}
-        if (activeFf === ff) activeFf = null;
-        if (aborted) {
-          rmDirSafe(outDir);
-          return finishCb(new Error("Sesión cancelada"));
-        }
-        // Limpiar cualquier segmento parcial antes del siguiente plan
         rmDirSafe(outDir);
         try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) {}
-        tryPlan(idx + 1);
+        return tryPlan(idx + 1);
       }
-    }, 180);
-    activePollTimer = pollTimer;
-
-    ff.on("error", function () {
-      if (!settled) {
-        settled = true;
-        clearInterval(pollTimer);
-        if (activePollTimer === pollTimer) activePollTimer = null;
-        if (activeFf === ff) activeFf = null;
-        if (aborted) return finishCb(new Error("Sesión cancelada"));
-        tryPlan(idx + 1);
+      hlsSessions[hlsId] = sess;
+      if (ownerKey) ownerToHls[ownerKey] = hlsId;
+      if (sess.endedCleanly && typeof sess.onEndedCleanly === "function") {
+        sess.onEndedCleanly(hlsId);
       }
-    });
-
-    ff.on("close", function (code) {
-      if (activeFf === ff) activeFf = null;
-      if (settled) {
-        if (hlsSessions[hlsId]) {
-          hlsSessions[hlsId].ff = null;
-          if (code === 0) {
-            hlsSessions[hlsId].endedCleanly = true;
-            if (typeof opts.onEndedCleanly === "function") opts.onEndedCleanly(hlsId);
-          }
-        }
-        return;
-      }
-      if (code === 0 && !aborted && firstSegAt > 0) {
-        return resolveReadySession(true);
-      }
-      settled = true;
-      clearInterval(pollTimer);
-      if (activePollTimer === pollTimer) activePollTimer = null;
-      if (aborted) {
-        rmDirSafe(outDir);
-        return finishCb(new Error("Sesión cancelada"));
-      }
-      rmDirSafe(outDir);
-      try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) {}
-      tryPlan(idx + 1);
+      return finishCb(null, sess);
     });
   }
 
@@ -553,8 +801,17 @@ function serveHlsFile(hlsId, filename, req, res) {
     res.writeHead(404, { "Access-Control-Allow-Origin": "*" });
     return res.end("Not found");
   }
-  if (hlsSessions[hlsId]) {
-    hlsSessions[hlsId].lastAccessAt = Date.now();
+  var sess = hlsSessions[hlsId];
+  if (sess) {
+    sess.lastAccessAt = Date.now();
+    var segMatch = /^seg_(\d+)\.ts$/i.exec(filename);
+    if (segMatch) {
+      var segIdx = parseInt(segMatch[1], 10);
+      if (segIdx > sess.lastRequestedSegIdx) sess.lastRequestedSegIdx = segIdx;
+      maybeScheduleMore(sess);
+    } else if (/\.m3u8$/i.test(filename)) {
+      maybeScheduleMore(sess);
+    }
   }
 
   var isM3u8 = /\.m3u8$/i.test(filename);
@@ -582,7 +839,6 @@ function serveHlsFile(hlsId, filename, req, res) {
       return res.end();
     }
 
-    // Soporte HTTP Range para Roku, Chromecast y hls.js
     var rangeHeader = req.headers && req.headers.range;
     if (rangeHeader && !isM3u8) {
       var m = /^bytes=(\d*)-(\d*)$/.exec(String(rangeHeader).trim());
@@ -599,7 +855,6 @@ function serveHlsFile(hlsId, filename, req, res) {
     }
 
     if (isM3u8) {
-      // Leer playlist completo en memoria para Content-Length exacto y entrega atómica
       return fs.readFile(hFile, function (rErr, buf) {
         if (rErr) {
           res.writeHead(404, { "Access-Control-Allow-Origin": "*" });
@@ -618,7 +873,7 @@ function serveHlsFile(hlsId, filename, req, res) {
 }
 
 // ============================================================================
-// 3. MOTOR SAMSUNG DLNA MPEG-TS
+// 4. MOTOR SAMSUNG DLNA MPEG-TS
 // ============================================================================
 function killActiveDlnaFf() {
   if (activeDlnaFf) {
@@ -671,19 +926,19 @@ function streamDlnaTs(entry, req, res, callbacks) {
       return res.end("Error streaming DLNA");
     }
     var plan = plans[idx];
-    var modeLabel = plan.transcode ? (plan.useVaapi ? "VA-API H.264" : "CPU H.264") : "Direct Copy";
-    console.log("[dlna-ts] " + modeLabel + " audio=" + (entry.audio || 0) + (entry.start > 0 ? " start=" + entry.start + "s" : ""));
-    if (callbacks.onMode) callbacks.onMode(modeLabel);
-
     var args = [];
     pushCommonInputArgs(args, entry.proxyPath, {
       useVaapi: plan.useVaapi,
+      hwDecode: plan.hwDecode,
       start: entry.start || 0,
       audio: entry.audio || 0,
     });
     pushVideoEncodeArgs(args, plan, true, entry);
-    pushAudioEncodeArgs(args);
-    args.push("-flush_packets", "1", "-mpegts_flags", "+resend_headers", "-f", "mpegts", "pipe:1");
+    var reencodedAudio = pushAudioEncodeArgs(args, entry, entry.audio || 0, !plan.transcode);
+    var modeLabel = formatPlanLabel(plan, !reencodedAudio);
+    console.log("[dlna-ts] " + modeLabel + " audio=" + (entry.audio || 0) + (entry.start > 0 ? " start=" + entry.start + "s" : ""));
+    if (callbacks.onMode) callbacks.onMode(modeLabel);
+    args.push("-avoid_negative_ts", "make_zero", "-flush_packets", "1", "-mpegts_flags", "+resend_headers", "-f", "mpegts", "pipe:1");
 
     var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
     currentFf = ff;
@@ -738,7 +993,7 @@ function streamDlnaTs(entry, req, res, callbacks) {
 }
 
 // ============================================================================
-// 4. FALLBACK WEB fMP4 (para navegadores sin MSE / hls.js)
+// 5. FALLBACK WEB fMP4 (para navegadores sin MSE / hls.js)
 // ============================================================================
 function killWebMp4(sid) {
   var key = String(sid || "default");
@@ -783,11 +1038,12 @@ function streamWebMp4(entry, opts, req, res) {
     var args = [];
     pushCommonInputArgs(args, entry.proxyPath, {
       useVaapi: plan.useVaapi,
+      hwDecode: plan.hwDecode,
       start: opts.start || 0,
       audio: opts.audio || 0,
     });
     pushVideoEncodeArgs(args, plan, false, entry);
-    pushAudioEncodeArgs(args);
+    pushAudioEncodeArgs(args, entry, opts.audio || 0, !plan.transcode);
     args.push(
       "-avoid_negative_ts", "make_zero",
       "-flush_packets", "1",
@@ -844,7 +1100,7 @@ function streamWebMp4(entry, opts, req, res) {
 }
 
 // ============================================================================
-// 5. SUBTÍTULOS (SRT <-> WebVTT con desplazamiento exacto)
+// 6. SUBTÍTULOS (SRT <-> WebVTT con desplazamiento exacto)
 // ============================================================================
 function parseSrtTime(ts) {
   var m = /^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})$/.exec(String(ts || "").trim());
@@ -924,11 +1180,10 @@ function convertToShiftedSrt(rawText, offsetSec) {
 }
 
 // ============================================================================
-// 6. LIMPIEZA Y APAGADO SEGURO
+// 7. LIMPIEZA Y APAGADO SEGURO
 // ============================================================================
 function pruneIdleSessions() {
   var now = Date.now();
-  // Limpiar sesiones HLS web inactivas (> 3.5 min sin peticiones de segmentos)
   Object.keys(hlsSessions).forEach(function (id) {
     var s = hlsSessions[id];
     if (!s) return;
@@ -964,6 +1219,7 @@ module.exports = {
   pickMatchingSubtitle: pickMatchingSubtitle,
   probeStream: probeStream,
   canDirectCopy: canDirectCopy,
+  canDirectCopyAudio: canDirectCopyAudio,
   startHlsSession: startHlsSession,
   stopHlsSession: stopHlsSession,
   stopOwnerHls: stopOwnerHls,
@@ -978,8 +1234,13 @@ module.exports = {
   pruneIdleSessions: pruneIdleSessions,
   shutdownAll: shutdownAll,
   getStats: function () {
+    var activeFf = 0;
+    Object.keys(hlsSessions).forEach(function (id) {
+      if (hlsSessions[id] && hlsSessions[id].chunkInFlight) activeFf += 1;
+    });
     return {
       activeHls: Object.keys(hlsSessions).length,
+      activeHlsFfmpeg: activeFf,
       activeMp4: Object.keys(activeWebMp4).length,
       activeDlna: activeDlnaFf ? 1 : 0,
       cachedProbes: Object.keys(probeCache).length,

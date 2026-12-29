@@ -2958,8 +2958,8 @@
           state.hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
-            maxBufferLength: 45,
-            maxMaxBufferLength: 90,
+            maxBufferLength: 24,
+            maxMaxBufferLength: 45,
             manifestLoadingMaxRetry: 6,
             levelLoadingMaxRetry: 6,
             fragLoadingMaxRetry: 6,
