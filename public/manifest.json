@@ -9,8 +9,8 @@
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
   "orientation": "any",
-  "background_color": "#0c0f16",
-  "theme_color": "#10131a",
+  "background_color": "#08090f",
+  "theme_color": "#0e1018",
   "categories": ["entertainment", "video"],
   "icons": [
     {

@@ -1018,7 +1018,7 @@
     if (!searchPopover) return;
     searchPopover.innerHTML = `
       <div class="search-pop-head"><span>${esc(head)}</span></div>
-      <div style="padding:10px 4px;color:var(--md-on-surface-variant);font-size:0.84rem;">${esc(message)}</div>
+      <div class="md-inline-state">${esc(message)}</div>
     `;
     searchPopover.classList.remove("hidden");
   }
@@ -1031,10 +1031,10 @@
     searchPopover.innerHTML = `
       <div class="search-pop-head">
         <span>Coincidencias para "${esc(q)}"</span>
-        <button type="button" class="search-pop-clear" id="search-view-all-btn"><span class="ms" style="font-size:15px;vertical-align:middle;">search</span> Ver todos</button>
+        <button type="button" class="search-pop-clear" id="search-view-all-btn"><span class="ms md-ms-sm">search</span> Ver todos</button>
       </div>
       <div class="search-live-list" id="search-live-list" role="listbox" aria-label="Sugerencias de búsqueda"></div>
-      <button type="button" class="search-live-more" id="search-live-more-btn"><span class="ms" style="font-size:16px;">arrow_forward</span> Ver todos los resultados</button>
+      <button type="button" class="search-live-more" id="search-live-more-btn"><span class="ms md-ms-md">arrow_forward</span> Ver todos los resultados</button>
     `;
     searchPopover.classList.remove("hidden");
     const listEl = $("search-live-list");
@@ -1046,7 +1046,7 @@
       const candidates = buildImageCandidates([it.poster, it.backdrop], it.id);
       const poster = candidates[0] ? `<img class="search-live-thumb" loading="lazy" referrerpolicy="no-referrer" src="${esc(candidates[0])}" alt="">` : '<span class="search-live-thumb-fallback"><span class="ms">movie</span></span>';
       const meta = [it.year && it.year !== "—" ? it.year : "", isSeriesItem(it) ? "Serie" : "Película", it.score && it.score !== "—" ? "★ " + it.score : ""].filter(Boolean).join(" · ");
-      btn.innerHTML = `${poster}<span class="search-live-text"><span class="search-live-title">${esc(it.title)}</span><span class="search-live-meta">${esc(meta)}</span></span><span class="ms" style="font-size:18px;color:var(--md-on-surface-muted);">chevron_right</span>`;
+      btn.innerHTML = `${poster}<span class="search-live-text"><span class="search-live-title">${esc(it.title)}</span><span class="search-live-meta">${esc(meta)}</span></span><span class="ms md-search-chevron">chevron_right</span>`;
       btn.onclick = () => {
         abortSearchSuggestions();
         searchPopover.classList.add("hidden");
@@ -2289,7 +2289,7 @@
     if (state.detailCache[item.id]) {
       return renderDetailModal(item, state.detailCache[item.id]);
     }
-    detailBody.innerHTML = `<div style="padding:56px;text-align:center;color:var(--md-on-surface-variant);"><div class="md-spinner" style="margin:0 auto 14px;"></div>Cargando ficha de ${esc(item.title || "título")}...</div>`;
+    detailBody.innerHTML = `<div class="md-inline-loading"><div class="md-spinner"></div>Cargando ficha de ${esc(item.title || "título")}...</div>`;
     try {
       const det = await fetchDetailCached(item.id);
       if (state.openDetailId !== item.id || detailModal.classList.contains("hidden")) return;
@@ -2311,7 +2311,7 @@
     if (detailModal.classList.contains("hidden")) {
       detailModal.classList.remove("hidden");
       activateFocusTrap("detail", detailModal, $("detail-close"));
-      detailBody.innerHTML = '<div style="padding:56px;text-align:center;color:var(--md-on-surface-variant);"><div class="md-spinner" style="margin:0 auto 14px;"></div>Cargando ficha...</div>';
+      detailBody.innerHTML = '<div class="md-inline-loading"><div class="md-spinner"></div>Cargando ficha...</div>';
     }
     state.openDetailId = cleanId;
     if (opts.history !== false && !(history.state && history.state.detailId === cleanId)) {
@@ -2456,12 +2456,12 @@
           b.onclick = async () => {
             seasonsEl.querySelectorAll(".md-filter-chip").forEach((c) => c.classList.remove("active"));
             b.classList.add("active");
-            epsEl.innerHTML = '<div style="color:var(--md-on-surface-variant);padding:10px;">Cargando temporada...</div>';
+            epsEl.innerHTML = '<div class="md-inline-state">Cargando temporada...</div>';
             try {
               const sDet = await fetchDetailCached(s.id);
               renderEpisodesList(epsEl, Object.assign({}, rich, (sDet && sDet.item) || { id: s.id }), (sDet && sDet.episodes) || [], seasons);
             } catch (e) {
-              epsEl.innerHTML = `<div style="color:var(--md-on-surface-variant);padding:10px;">No se pudo cargar la temporada: ${esc(e.message)}</div>`;
+              epsEl.innerHTML = `<div class="md-inline-state md-inline-state--error">No se pudo cargar la temporada: ${esc(e.message)}</div>`;
             }
           };
           seasonsEl.appendChild(b);
@@ -2474,7 +2474,7 @@
   function renderEpisodesList(container, showItem, episodes, seasons) {
     container.innerHTML = "";
     if (!episodes.length) {
-      container.innerHTML = '<div style="color:var(--md-on-surface-variant);padding:10px;">No se encontraron episodios para esta temporada.</div>';
+      container.innerHTML = '<div class="md-inline-state">No se encontraron episodios para esta temporada.</div>';
       return;
     }
     const prog = getItemProgress(showItem.id);
@@ -3519,7 +3519,7 @@
     castScanBtn.disabled = true;
     castScanProgress.classList.remove("hidden");
     if (!state.cast.devices.length) {
-      castDevicesList.innerHTML = '<div style="padding:20px;text-align:center;color:var(--md-on-surface-variant);">Buscando televisores Google TV, Samsung y Roku en tu red...</div>';
+      castDevicesList.innerHTML = '<div class="md-inline-state md-inline-state--center">Buscando televisores Google TV, Samsung y Roku en tu red...</div>';
     }
     try {
       const scanNonce = state.cast.opNonce;
@@ -3534,7 +3534,7 @@
         return scanCastDevices(true);
       }
     } catch (e) {
-      castDevicesList.innerHTML = `<div style="padding:16px;color:var(--md-error);">Error buscando TVs: ${esc(e.message)}</div>`;
+      castDevicesList.innerHTML = `<div class="md-inline-state md-inline-state--error">Error buscando TVs: ${esc(e.message)}</div>`;
     } finally {
       castScanBtn.disabled = false;
       castScanProgress.classList.add("hidden");
@@ -3546,10 +3546,10 @@
     const list = state.cast.devices;
     if (!list.length) {
       castDevicesList.innerHTML = `
-        <div class="empty-state" style="padding:28px 20px;">
-          <span class="ms" style="font-size:36px;margin-bottom:8px;opacity:0.7;">tv_off</span>
+        <div class="empty-state md-inline-empty">
+          <span class="ms md-inline-empty-icon">tv_off</span>
           <div>No se encontraron TVs encendidas en tu Wi-Fi.</div>
-          <div style="font-size:0.8rem;margin-top:6px;">Encendé tu Google TV, Samsung Smart TV o Roku en la misma red y tocá <strong>Buscar</strong>.</div>
+          <div class="md-inline-hint">Encendé tu Google TV, Samsung Smart TV o Roku en la misma red y tocá <strong>Buscar</strong>.</div>
         </div>
       `;
       return;
@@ -3562,9 +3562,9 @@
       const iconName = dev.type === "chromecast" ? "cast" : dev.type === "dlna" ? "tv" : "connected_tv";
       const rokuExtra = dev.type === "roku"
         ? (dev.hasMediaAssistant
-            ? ' · <span style="color:var(--md-success);font-weight:600;">Media Assistant listo</span>'
+            ? ' · <span class="md-cast-status-ok">Media Assistant listo</span>'
             : dev.needsMediaAssistant
-              ? ' · <span style="color:var(--md-gold);">Requiere app Media Assistant</span>'
+              ? ' · <span class="md-cast-status-warn">Requiere app Media Assistant</span>'
               : "")
         : "";
 
