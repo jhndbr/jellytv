@@ -34,6 +34,30 @@ function normalizeType(t) {
   return "";
 }
 
+function classifyDeviceProfile(type, model, name) {
+  var t = normalizeType(type);
+  var text = (String(model || "") + " " + String(name || "")).toLowerCase();
+  if (t === "chromecast") {
+    if (/chromecast\s*(1|2|3|gen|hd\b)?$/i.test(text.trim()) && !/ultra|google\s*tv|android|sabrina|boreal|shield|bravia|tcl|hisense|xiaomi|mi\s*box|onn/i.test(text)) {
+      return { profileId: "chromecast_legacy", profileLabel: "Chromecast HD (H.264)" };
+    }
+    return { profileId: "googletv", profileLabel: "Google TV / Android TV (HEVC · 5.1)" };
+  }
+  if (t === "dlna") {
+    if (/samsung|tizen|qled|crystal|oled|the\s*frame|au\d|bu\d|cu\d|du\d|tu\d|ru\d|nu\d/i.test(text)) {
+      return { profileId: "samsung_dlna", profileLabel: "Samsung DLNA (MPEG-TS · 5.1)" };
+    }
+    return { profileId: "dlna_generic", profileLabel: "Smart TV DLNA (H.264)" };
+  }
+  if (t === "roku") {
+    if (/4k|ultra|premiere|streambar|stick\+|plus|pro|os\s*(1[1-9]|[2-9]\d)/i.test(text)) {
+      return { profileId: "roku_4k", profileLabel: "Roku 4K (HEVC · 5.1)" };
+    }
+    return { profileId: "roku_legacy", profileLabel: "Roku HD (H.264)" };
+  }
+  return { profileId: "web", profileLabel: "Genérico" };
+}
+
 function isValidHost(host) {
   var h = String(host || "").trim();
   if (!h || h.length > 253) return false;
@@ -331,6 +355,7 @@ function discoverDevices(lanIp, cb) {
       var id = item.type + ":" + item.host + ":" + item.port;
       if (item.type === "chromecast") {
         fetchChromecastName(item.host, function (friendlyName, model) {
+          var prof = classifyDeviceProfile("chromecast", model, friendlyName);
           byHostType[dedupeKey] = {
             id: id,
             name: friendlyName,
@@ -338,6 +363,8 @@ function discoverDevices(lanIp, cb) {
             host: item.host,
             port: item.port,
             type: "chromecast",
+            profileId: prof.profileId,
+            profileLabel: prof.profileLabel,
             online: true,
           };
           if (--enrichPending === 0) finalizeList();
@@ -345,6 +372,7 @@ function discoverDevices(lanIp, cb) {
       } else if (item.type === "dlna") {
         fetchDlnaInfo(item.host, item.port, item.dmrPath, function (info) {
           if (info && !byHostType[dedupeKey]) {
+            var prof = classifyDeviceProfile("dlna", info.model, info.name);
             byHostType[dedupeKey] = {
               id: id,
               name: info.name,
@@ -353,6 +381,8 @@ function discoverDevices(lanIp, cb) {
               port: item.port,
               dmrPath: info.dmrPath,
               type: "dlna",
+              profileId: prof.profileId,
+              profileLabel: prof.profileLabel,
               online: true,
             };
           }
@@ -361,6 +391,7 @@ function discoverDevices(lanIp, cb) {
       } else if (item.type === "roku") {
         fetchRokuInfo(item.host, item.port, function (info) {
           if (info) {
+            var prof = classifyDeviceProfile("roku", info.model, info.name);
             byHostType[dedupeKey] = {
               id: id,
               name: info.name,
@@ -368,6 +399,8 @@ function discoverDevices(lanIp, cb) {
               host: item.host,
               port: item.port,
               type: "roku",
+              profileId: prof.profileId,
+              profileLabel: prof.profileLabel,
               hasMediaAssistant: !!info.hasMediaAssistant,
               needsMediaAssistant: !!info.needsMediaAssistant,
               online: true,
@@ -381,7 +414,19 @@ function discoverDevices(lanIp, cb) {
     });
 
     function finalizeList() {
-      var list = Object.keys(byHostType).map(function (k) { return byHostType[k]; });
+      // Si un mismo host (IP) anuncia múltiples protocolos (ej. Android TV con Chromecast + DLNA),
+      // priorizar el protocolo nativo superior (chromecast > roku > dlna) para no duplicar la misma TV.
+      var prio = { chromecast: 3, roku: 2, dlna: 1 };
+      var byHost = {};
+      Object.keys(byHostType).forEach(function (k) {
+        var dev = byHostType[k];
+        if (!dev || !dev.host) return;
+        var existing = byHost[dev.host];
+        if (!existing || (prio[dev.type] || 0) > (prio[existing.type] || 0)) {
+          byHost[dev.host] = dev;
+        }
+      });
+      var list = Object.keys(byHost).map(function (h) { return byHost[h]; });
       list.sort(function (a, b) { return String(a.name).localeCompare(String(b.name)); });
       finishAll(list);
     }
@@ -539,6 +584,7 @@ function createChromecastClient(host, port, onUpdate, onClose) {
   var mediaSessionId = null;
   var activeLoadReqId = 0;
   var destroyed = false;
+  var lastRxAt = Date.now();
   var waiters = [];
 
   function sendCast(destId, ns, payloadObj) {
@@ -684,13 +730,22 @@ function createChromecastClient(host, port, onUpdate, onClose) {
     sock.setTimeout(7000);
     sock.on("secureConnect", function () {
       sock.setTimeout(0);
+      lastRxAt = Date.now();
       sendCast("receiver-0", "urn:x-cast:com.google.cast.tp.connection", { type: "CONNECT" });
       hbTimer = setInterval(function () {
+        if (destroyed || !sock || sock.destroyed) return;
+        // Watchdog: si la TV se apagó sin cerrar TCP, cortar y liberar recursos tras >25s sin tráfico
+        if (Date.now() - lastRxAt > 25000) {
+          console.log("[cast] Google TV sin respuesta de heartbeat (" + host + "), cerrando sesión");
+          try { sock.destroy(); } catch (e) {}
+          return;
+        }
         sendCast("receiver-0", "urn:x-cast:com.google.cast.tp.heartbeat", { type: "PING" });
       }, 5000);
       fin(null);
     });
     sock.on("data", function (chunk) {
+      lastRxAt = Date.now();
       rxBuf = Buffer.concat([rxBuf, chunk]);
       processBuffer();
     });
@@ -824,17 +879,18 @@ function createChromecastClient(host, port, onUpdate, onClose) {
           });
           var activeTracks = opts.activeSubTrackId > 0 ? [opts.activeSubTrackId] : [];
           var contentType = opts.contentType || "application/vnd.apple.mpegurl";
+          var isLive = !!opts.isLive;
           var media = {
             contentId: opts.url,
             contentType: contentType,
-            streamType: "BUFFERED",
+            streamType: isLive ? "LIVE" : "BUFFERED",
             metadata: {
               metadataType: 0,
               title: opts.title || "JellyTV",
-              subtitle: opts.subtitle || "",
+              subtitle: opts.subtitle || (isLive ? "TV en Vivo" : ""),
               images: opts.poster ? [{ url: opts.poster }] : [],
             },
-            tracks: tracks,
+            tracks: isLive ? [] : tracks,
             textTrackStyle: {
               foregroundColor: "#FFFFFFFF",
               backgroundColor: "#00000099",
@@ -867,7 +923,10 @@ function createChromecastClient(host, port, onUpdate, onClose) {
                 return setTimeout(function () { attemptPlay(true, false); }, 500);
               }
               if (loadErr) return cb(loadErr);
-              return cb(new Error("Google TV rechazó el stream (" + loadData.type + (loadData.detailedErrorCode ? " · " + loadData.detailedErrorCode : "") + ")"));
+              var rejErr = new Error("Google TV rechazó el stream (" + loadData.type + (loadData.detailedErrorCode ? " · " + loadData.detailedErrorCode : "") + ")");
+              rejErr.isLoadFailed = true;
+              rejErr.detailedErrorCode = loadData.detailedErrorCode || 0;
+              return cb(rejErr);
             }
             if (statusTimer) clearInterval(statusTimer);
             statusTimer = setInterval(function () {
@@ -877,14 +936,15 @@ function createChromecastClient(host, port, onUpdate, onClose) {
             }, 2500);
             cb(null);
           });
-          if (!sendCast(tId, "urn:x-cast:com.google.cast.media", {
+          var loadPayload = {
             type: "LOAD",
             requestId: rId,
             autoplay: true,
-            currentTime: 0,
-            activeTrackIds: activeTracks,
+            activeTrackIds: isLive ? [] : activeTracks,
             media: media,
-          })) {
+          };
+          if (!isLive) loadPayload.currentTime = 0;
+          if (!sendCast(tId, "urn:x-cast:com.google.cast.media", loadPayload)) {
             activeLoadReqId = 0;
             rejectAllWaiters(new Error("No se pudo enviar el video a Google TV"));
           }
@@ -1022,6 +1082,7 @@ function createDlnaClient(host, port, onUpdate, onClose, optsExtra) {
   var wasPlaying = false;
   var manualStop = false;
   var playStartedAt = 0;
+  var consecutivePollFails = 0;
 
   function soapCall(controlPath, serviceType, action, innerXml, cb) {
     var envelope =
@@ -1097,10 +1158,21 @@ function createDlnaClient(host, port, onUpdate, onClose, optsExtra) {
 
   function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
+    consecutivePollFails = 0;
     pollTimer = setInterval(function () {
       if (destroyed) return;
       soapCall(avControlPath, "urn:schemas-upnp-org:service:AVTransport:1", "GetTransportInfo", "<InstanceID>0</InstanceID>", function (err, xml) {
-        if (err || destroyed) return;
+        if (destroyed) return;
+        if (err) {
+          consecutivePollFails += 1;
+          if (consecutivePollFails >= 4) {
+            console.log("[cast/dlna] TV Samsung no responde tras 4 sondeos (" + host + "), cerrando sesión");
+            destroy();
+            if (onClose) onClose();
+          }
+          return;
+        }
+        consecutivePollFails = 0;
         var stMatch = /<CurrentTransportState>([^<]+)<\/CurrentTransportState>/i.exec(xml);
         var tState = stMatch ? stMatch[1].trim() : "";
         var mapped = tState === "PLAYING" ? "PLAYING" : tState === "PAUSED_PLAYBACK" ? "PAUSED" : tState === "TRANSITIONING" ? "BUFFERING" : "IDLE";
@@ -1142,11 +1214,15 @@ function createDlnaClient(host, port, onUpdate, onClose, optsExtra) {
       wasPlaying = false;
       playStartedAt = Date.now();
       var title = opts.title || "JellyTV";
-      var dlnaFlags = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+      var isLive = !!opts.isLive;
+      var dlnaFlags = isLive
+        ? "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01500000000000000000000000000000"
+        : "DLNA.ORG_PN=AVC_TS_HD_EU_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
       var proto = "http-get:*:" + (opts.contentType || "video/mpeg") + ":" + dlnaFlags;
-      var durAttr = opts.duration > 0 ? ' duration="' + formatHms(opts.duration) + '"' : "";
+      var durAttr = !isLive && opts.duration > 0 ? ' duration="' + formatHms(opts.duration) + '"' : "";
+      var upnpClass = isLive ? "object.item.videoItem.videoBroadcast" : "object.item.videoItem.movie";
       var artTag = opts.poster ? "<upnp:albumArtURI>" + xmlEsc(opts.poster) + "</upnp:albumArtURI>" : "";
-      var captionTag = opts.subtitleUrl
+      var captionTag = !isLive && opts.subtitleUrl
         ? '<sec:CaptionInfoEx sec:type="srt">' + xmlEsc(opts.subtitleUrl) + "</sec:CaptionInfoEx>"
         : "";
       var didl =
@@ -1156,7 +1232,7 @@ function createDlnaClient(host, port, onUpdate, onClose, optsExtra) {
         'xmlns:sec="http://www.sec.co.kr/">' +
         '<item id="0" parentID="-1" restricted="1">' +
         "<dc:title>" + xmlEsc(title) + "</dc:title>" +
-        "<upnp:class>object.item.videoItem.movie</upnp:class>" +
+        "<upnp:class>" + upnpClass + "</upnp:class>" +
         artTag +
         '<res protocolInfo="' + xmlEsc(proto) + '"' + durAttr + ">" + xmlEsc(opts.url) + "</res>" +
         captionTag +
@@ -1221,6 +1297,7 @@ function createRokuClient(host, port, onUpdate, onClose) {
   var wasPlaying = false;
   var manualStop = false;
   var playStartedAt = 0;
+  var consecutivePollFails = 0;
 
   function ecpRequest(method, reqPath, timeoutMs, cb) {
     var req = http.request({
@@ -1254,10 +1331,21 @@ function createRokuClient(host, port, onUpdate, onClose) {
 
   function startPolling() {
     if (pollTimer) clearInterval(pollTimer);
+    consecutivePollFails = 0;
     pollTimer = setInterval(function () {
       if (destroyed) return;
       ecpRequest("GET", "/query/media-player", 4000, function (err, code, xml) {
-        if (err || code !== 200 || destroyed) return;
+        if (destroyed) return;
+        if (err || code !== 200) {
+          consecutivePollFails += 1;
+          if (consecutivePollFails >= 4) {
+            console.log("[cast/roku] Roku no responde tras 4 sondeos (" + host + "), cerrando sesión");
+            destroy();
+            if (onClose) onClose();
+          }
+          return;
+        }
+        consecutivePollFails = 0;
         var stM = /<player[^>]*\bstate="([^"]+)"/i.exec(xml);
         var rawState = stM ? stM[1].toLowerCase().trim() : "";
         var mapped = "IDLE";
@@ -1388,6 +1476,7 @@ module.exports = {
   VALID_TYPES: VALID_TYPES,
   DEFAULT_PORTS: DEFAULT_PORTS,
   normalizeType: normalizeType,
+  classifyDeviceProfile: classifyDeviceProfile,
   isValidHost: isValidHost,
   discoverDevices: discoverDevices,
   getCachedDevices: getCachedDevices,

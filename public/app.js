@@ -177,6 +177,8 @@
       playNonce: 0,
       autoNextTimer: null,
       lastSubIndex: -1,
+      pendingSeekTarget: null,
+      seekTimer: null,
     },
     cast: {
       devices: [],
@@ -186,6 +188,9 @@
       lastContentId: "",
       minimized: sessionStorage.getItem(SS_CAST_MINIMIZED) === "1",
       seekingDrag: false,
+      pendingSeekTarget: null,
+      seekTimer: null,
+      seekingInFlight: false,
       pollTimer: null,
       opNonce: 0,
     },
@@ -756,7 +761,7 @@
     const r = route || { view: "home", params: {} };
     const p = r.params || {};
     if (r.view === "home" || !r.view) return "/";
-    if (["movies", "series", "anime", "kids", "mylist"].includes(r.view)) return "/" + r.view;
+    if (["movies", "series", "livetv", "anime", "kids", "mylist"].includes(r.view)) return "/" + r.view;
     if (r.view === "explore") {
       const k = p.exploreKey ? String(p.exploreKey) : "";
       return "/explore" + (k ? "/" + encodeURIComponent(k) : "");
@@ -786,7 +791,7 @@
     if (path === "/") return { view: "home", params: {} };
     const segs = path.split("/").filter(Boolean).map((s) => { try { return decodeURIComponent(s); } catch { return s; } });
     const first = segs[0];
-    if (["movies", "series", "anime", "kids", "mylist"].includes(first)) return { view: first, params: {} };
+    if (["movies", "series", "livetv", "anime", "kids", "mylist"].includes(first)) return { view: first, params: {} };
     if (first === "explore") return { view: "explore", params: { exploreKey: segs[1] || "" } };
     if (first === "catalogs") {
       return {
@@ -867,7 +872,7 @@
     state.filters = { genre: "all", year: "all", sort: "relevance" };
     state.activeCategory = "all";
     if (searchPopover) searchPopover.classList.add("hidden");
-    const labels = { home: "Inicio", movies: "Películas", series: "Series", anime: "Anime", kids: "Infantil", explore: "Explorar", mylist: "Mi Lista", catalogs: "Plataformas", search: "Búsqueda" };
+    const labels = { home: "Inicio", movies: "Películas", series: "Series", livetv: "TV en Vivo", anime: "Anime", kids: "Infantil", explore: "Explorar", mylist: "Mi Lista", catalogs: "Plataformas", search: "Búsqueda" };
     setActiveNav(target.view === "search" ? "" : target.view);
     if (target.view === "catalogs") {
       const id = target.params.catalogId || state.catalog.id || "netflix";
@@ -875,6 +880,8 @@
       state.catalog.sort = (target.params.sort === "rating" || target.params.sort === "available_first") ? target.params.sort : "available_first";
       state.catalog.availFilter = target.params.avail === "all" ? "all" : "available";
       await loadCatalogsView(id, type, { fromRoute: true });
+    } else if (target.view === "livetv") {
+      await loadLiveTvView({ fromRoute: true });
     } else if (target.view === "explore") {
       state.exploreKey = target.params.exploreKey || "a";
       loadExploreView(state.exploreKey, { fromRoute: true });
@@ -935,7 +942,7 @@
     setTimeout(() => wave.remove(), 560);
   });
 
-  // Rail expand/collapse + Surface theme (Dark / OLED) + Scroll elevation
+  // Rail expand/collapse + Scroll elevation (tema OLED/Claro automático según el sistema)
   if (localStorage.getItem(LS_RAIL_EXPANDED) === "1") {
     appShell.classList.add("rail-expanded");
   }
@@ -945,22 +952,8 @@
       try { localStorage.setItem(LS_RAIL_EXPANDED, expanded ? "1" : "0"); } catch {}
     };
   }
-
-  function applySurfaceTheme(mode) {
-    const isOled = mode === "oled";
-    document.documentElement.setAttribute("data-theme", isOled ? "oled" : "dark");
-    if (themeToggleIcon) themeToggleIcon.textContent = isOled ? "dark_mode" : "contrast";
-    if (themeToggleLabel) themeToggleLabel.textContent = isOled ? "Oscuro" : "OLED";
-    try { localStorage.setItem(LS_THEME, isOled ? "oled" : "dark"); } catch {}
-  }
-  applySurfaceTheme(localStorage.getItem(LS_THEME) || "dark");
-  if (themeToggleBtn) {
-    themeToggleBtn.onclick = () => {
-      const cur = document.documentElement.getAttribute("data-theme") === "oled" ? "oled" : "dark";
-      applySurfaceTheme(cur === "oled" ? "dark" : "oled");
-      showToast(cur === "oled" ? "Superficie Material Oscuro activada" : "Superficie OLED Negro Puro activada");
-    };
-  }
+  document.documentElement.removeAttribute("data-theme");
+  try { localStorage.removeItem(LS_THEME); } catch {}
 
   window.addEventListener("scroll", () => {
     const y = window.scrollY || 0;
@@ -2244,6 +2237,241 @@
     }
   }
 
+  // ==================== TV EN VIVO (CANALES + CAST A TV) ====================
+  const liveTvState = {
+    categories: [],
+    activeColumnId: "",
+    channels: [],
+    filterQuery: "",
+  };
+
+  function castLiveChannel(channel, channelList) {
+    if (!channel || !channel.channelCode) return;
+    const list = Array.isArray(channelList) && channelList.length ? channelList : [channel];
+    const idx = list.findIndex((c) => c && c.channelCode === channel.channelCode);
+    const payload = {
+      isLive: true,
+      channelCode: channel.channelCode,
+      title: channel.name || channel.channelCode,
+      subtitle: "TV en Vivo",
+      poster: channel.logo || "",
+      channels: list.slice(0, 120).map((c) => ({
+        channelCode: c.channelCode,
+        name: c.name || c.channelCode,
+        logo: c.logo || "",
+      })),
+      channelIndex: idx >= 0 ? idx : 0,
+      maxHeight: (state.prefs && state.prefs.maxHeight) || 0,
+    };
+    if (state.cast.selectedDevice && state.cast.selectedDevice.host) {
+      return sendToTv(state.cast.selectedDevice, payload);
+    }
+    openCastModal(payload);
+  }
+
+  async function openLivePlayer(channel) {
+    if (!channel || !channel.channelCode) return;
+    const wasActive = state.player.active;
+    if (!wasActive) {
+      const hs = history.state || { base: state.baseRoute };
+      const base = hs.base || state.baseRoute;
+      const nextState = { base, overlay: { type: "player" }, overlayPushed: true };
+      history.pushState(nextState, "", location.pathname + location.search);
+    }
+    playerOverlay.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    state.player.active = true;
+    state.player.isLive = true;
+    state.player.contentId = "live:" + channel.channelCode;
+    state.player.seriesId = "";
+    state.player.duration = 0;
+    state.player.seekOffset = 0;
+    state.player.playNonce = (state.player.playNonce || 0) + 1;
+    const nonce = state.player.playNonce;
+    activateFocusTrap("player", playerOverlay, btnPlayPause || $("player-close"));
+
+    playerTitleEl.textContent = channel.name || channel.channelCode;
+    playerSubEl.textContent = "TV en Vivo";
+    playerCodecEl.textContent = "Sintonizando canal...";
+    if (resWrap) resWrap.classList.add("hidden");
+    destroyMediaSource();
+    showPlayerLoading("Conectando con señal en vivo...");
+
+    try {
+      const maxH = (state.prefs && state.prefs.maxHeight) || 0;
+      const r = await fetch(`/api/live/resolve?channelCode=${encodeURIComponent(channel.channelCode)}&maxHeight=${maxH}&sid=${encodeURIComponent(CLIENT_SID)}`).then((x) => x.json());
+      if (nonce !== state.player.playNonce || !state.player.active) return;
+      if (!r || !r.ok || !r.hlsUrl) {
+        return showPlayerError((r && r.error) || "No se pudo sintonizar el canal en vivo.");
+      }
+      state.player.usingHls = true;
+      playerCodecEl.textContent = `${r.modeLabel || "LIVE"} · EN VIVO`;
+      if (window.Hls && Hls.isSupported()) {
+        state.hls = new Hls({
+          enableWorker: true,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 8,
+          manifestLoadingMaxRetry: 8,
+          fragLoadingMaxRetry: 8,
+        });
+        state.hls.loadSource(r.hlsUrl);
+        state.hls.attachMedia(videoEl);
+        state.hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          videoEl.play().catch(() => {});
+        });
+        state.hls.on(Hls.Events.ERROR, (_, data) => {
+          if (!data || !data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) state.hls.startLoad();
+          else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) state.hls.recoverMediaError();
+          else showPlayerError("Se perdió la señal del canal en vivo.");
+        });
+      } else {
+        videoEl.src = r.hlsUrl;
+        videoEl.load();
+        videoEl.play().catch(() => {});
+      }
+    } catch (e) {
+      if (nonce !== state.player.playNonce || !state.player.active) return;
+      showPlayerError("Error conectando al canal: " + e.message);
+    }
+  }
+
+  function renderLiveChannelsGrid() {
+    contentRootEl.innerHTML = "";
+    const q = (liveTvState.filterQuery || "").trim().toLowerCase();
+    const visible = q
+      ? liveTvState.channels.filter((c) => String(c.name || "").toLowerCase().includes(q))
+      : liveTvState.channels;
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "live-toolbar";
+    toolbar.innerHTML = `
+      <h2 class="row-title" style="margin:0;">TV en Vivo (${visible.length} canales)</h2>
+      <input type="search" class="live-search-input" id="live-filter-input" placeholder="Filtrar canales por nombre..." value="${esc(liveTvState.filterQuery)}">
+    `;
+    contentRootEl.appendChild(toolbar);
+    const inp = toolbar.querySelector("#live-filter-input");
+    inp.addEventListener("input", () => {
+      liveTvState.filterQuery = inp.value;
+      renderLiveChannelsGrid();
+      const again = $("live-filter-input");
+      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+    });
+
+    if (!visible.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = q ? "No hay canales que coincidan con tu filtro." : "No se encontraron canales disponibles en esta categoría.";
+      contentRootEl.appendChild(empty);
+      return;
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "live-grid";
+    visible.forEach((ch) => {
+      const card = document.createElement("div");
+      card.className = "live-card";
+      const logoHtml = ch.logo
+        ? `<img class="live-logo" loading="lazy" referrerpolicy="no-referrer" src="${esc(ch.logo)}" alt="" onerror="this.style.display='none'">`
+        : `<div class="live-logo-fallback"><span class="ms">tv</span></div>`;
+      card.innerHTML = `
+        <div class="live-card-top">
+          ${logoHtml}
+          <div class="live-card-info">
+            <div class="live-card-name" title="${esc(ch.name)}">${esc(ch.name)}</div>
+            <div class="live-card-meta">
+              <span class="live-badge">EN VIVO</span>
+              ${ch.uhd ? "<span>HD/UHD</span>" : ""}
+            </div>
+          </div>
+        </div>
+        <div class="live-card-actions">
+          <button type="button" class="md-filled-btn md-btn-sm live-watch-btn"><span class="ms">play_arrow</span><span>Ver</span></button>
+          <button type="button" class="md-tonal-btn md-btn-sm live-cast-btn" title="Enviar canal a Google TV / Samsung / Roku"><span class="ms">cast</span><span>TV</span></button>
+        </div>
+      `;
+      card.querySelector(".live-watch-btn").onclick = () => openLivePlayer(ch);
+      card.querySelector(".live-cast-btn").onclick = () => castLiveChannel(ch, visible);
+      grid.appendChild(card);
+    });
+    contentRootEl.appendChild(grid);
+  }
+
+  async function loadLiveCategoryChannels(columnId) {
+    liveTvState.activeColumnId = String(columnId || "");
+    showStatus("Cargando canales en vivo...");
+    contentRootEl.innerHTML = '<div class="md-inline-loading"><div class="md-spinner"></div>Cargando canales en vivo...</div>';
+    try {
+      const url = `/api/live/channels?columnId=${encodeURIComponent(liveTvState.activeColumnId || "76182")}&page=1&pageSize=150`;
+      const data = await fetch(url).then((r) => r.json());
+      if (state.view !== "livetv") return;
+      if (!data || !data.ok) {
+        hideStatus();
+        contentRootEl.innerHTML = `<div class="empty-state">No se pudieron cargar los canales: ${esc((data && data.error) || "error de conexión")}</div>`;
+        return;
+      }
+      liveTvState.channels = Array.isArray(data.channels) ? data.channels : [];
+      hideStatus();
+      renderLiveChannelsGrid();
+    } catch (e) {
+      if (state.view !== "livetv") return;
+      hideStatus();
+      contentRootEl.innerHTML = `<div class="empty-state">Error cargando canales en vivo: ${esc(e.message)}</div>`;
+    }
+  }
+
+  async function loadLiveTvView() {
+    state.view = "livetv";
+    setActiveNav("livetv");
+    heroEl.classList.add("hidden");
+    platformStripEl.classList.add("hidden");
+    catalogBarEl.classList.add("hidden");
+    exploreBarEl.classList.add("hidden");
+    loadMoreWrap.classList.add("hidden");
+    filterBarEl.innerHTML = "";
+    filterBarEl.classList.add("hidden");
+    contentRootEl.innerHTML = '<div class="md-inline-loading"><div class="md-spinner"></div>Cargando categorías de TV en Vivo...</div>';
+
+    try {
+      if (!liveTvState.categories.length) {
+        const cData = await fetch("/api/live/categories").then((r) => r.json());
+        if (state.view !== "livetv") return;
+        if (cData && cData.ok && Array.isArray(cData.categories)) {
+          liveTvState.categories = cData.categories;
+        }
+      }
+      if (liveTvState.categories.length) {
+        filterBarEl.innerHTML = "";
+        const row = document.createElement("div");
+        row.className = "chip-row";
+        liveTvState.categories.forEach((cat, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          const isAct = liveTvState.activeColumnId
+            ? String(cat.id) === String(liveTvState.activeColumnId)
+            : idx === 0;
+          btn.className = "md-filter-chip" + (isAct ? " active" : "");
+          btn.textContent = cat.name;
+          btn.onclick = () => {
+            row.querySelectorAll(".md-filter-chip").forEach((b) => b.classList.remove("active"));
+            btn.classList.add("active");
+            loadLiveCategoryChannels(cat.id);
+          };
+          row.appendChild(btn);
+        });
+        filterBarEl.appendChild(row);
+        filterBarEl.classList.remove("hidden");
+        const initialId = liveTvState.activeColumnId || liveTvState.categories[0].id;
+        await loadLiveCategoryChannels(initialId);
+      } else {
+        await loadLiveCategoryChannels(76182);
+      }
+    } catch (e) {
+      if (state.view !== "livetv") return;
+      await loadLiveCategoryChannels(76182);
+    }
+  }
+
   // ==================== MODAL DE DETALLES (CON CACHÉ) ====================
   function mergeDefinedDetail(base, patch) {
     const out = Object.assign({}, base || {});
@@ -2958,12 +3186,13 @@
           state.hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
-            maxBufferLength: 24,
-            maxMaxBufferLength: 45,
+            startFragPrefetch: true,
+            maxBufferLength: 18,
+            maxMaxBufferLength: 32,
             manifestLoadingMaxRetry: 6,
             levelLoadingMaxRetry: 6,
             fragLoadingMaxRetry: 6,
-            fragLoadingRetryDelay: 600,
+            fragLoadingRetryDelay: 500,
           });
           state.hls.loadSource(hData.hlsUrl);
           state.hls.attachMedia(videoEl);
@@ -3013,6 +3242,7 @@
   }
 
   function getRealCurrentTime() {
+    if (state.player.pendingSeekTarget != null) return state.player.pendingSeekTarget;
     return state.player.seekOffset + (videoEl.currentTime || 0);
   }
 
@@ -3036,19 +3266,35 @@
     }
   }
 
-  function seekTo(targetSec) {
+  function seekTo(targetSec, debounceMs = 0) {
     const clamped = Math.max(0, Math.min(getRealDuration() - 2, Math.floor(targetSec)));
     // Seek instantáneo 0ms si el punto ya existe dentro del búfer HLS generado
     if (state.player.usingHls && isFinite(videoEl.duration) && videoEl.duration > 2) {
       const winStart = state.player.seekOffset;
       const winEnd = winStart + videoEl.duration - 2;
       if (clamped >= winStart && clamped <= winEnd) {
+        if (state.player.seekTimer) { clearTimeout(state.player.seekTimer); state.player.seekTimer = null; }
+        state.player.pendingSeekTarget = null;
         videoEl.currentTime = clamped - winStart;
         updateSeekUI();
         return;
       }
     }
-    startStreamPlayback(clamped);
+    state.player.pendingSeekTarget = clamped;
+    updateSeekUI();
+    showPlayerLoading(`Saltando a ${formatTime(clamped)}...`);
+    if (state.player.seekTimer) clearTimeout(state.player.seekTimer);
+    const runSeek = () => {
+      state.player.seekTimer = null;
+      const dest = state.player.pendingSeekTarget;
+      state.player.pendingSeekTarget = null;
+      if (dest != null && state.player.active) startStreamPlayback(dest);
+    };
+    if (debounceMs > 0) {
+      state.player.seekTimer = setTimeout(runSeek, debounceMs);
+    } else {
+      runSeek();
+    }
   }
 
   function persistProgress(force = false) {
@@ -3091,6 +3337,8 @@
     state.player.active = false;
     state.player.playing = false;
     state.player.playNonce++;
+    if (state.player.seekTimer) { clearTimeout(state.player.seekTimer); state.player.seekTimer = null; }
+    state.player.pendingSeekTarget = null;
     destroyMediaSource();
     fetch(`/api/stream-stop?sid=${encodeURIComponent(CLIENT_SID)}`).catch(() => {});
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -3217,16 +3465,19 @@
     drawerTouchX = null;
   }, { passive: true });
 
+  const stagePlayPauseIcon = $("stage-play-pause-icon");
   videoEl.addEventListener("playing", () => {
     hidePlayerLoading();
     state.player.playing = true;
     btnPlayPauseIcon.textContent = "pause";
+    if (stagePlayPauseIcon) stagePlayPauseIcon.textContent = "pause";
     requestWakeLock();
     pokePlayerControls();
   });
   videoEl.addEventListener("pause", () => {
     state.player.playing = false;
     btnPlayPauseIcon.textContent = "play_arrow";
+    if (stagePlayPauseIcon) stagePlayPauseIcon.textContent = "play_arrow";
     playerOverlay.classList.remove("controls-idle");
     releaseWakeLock();
     persistProgress();
@@ -3292,8 +3543,35 @@
   };
   const btnBack10 = $("btn-back-10");
   const btnFwd10 = $("btn-fwd-10");
-  if (btnBack10) btnBack10.onclick = () => seekTo(getRealCurrentTime() - SEEK_STEP);
-  if (btnFwd10) btnFwd10.onclick = () => seekTo(getRealCurrentTime() + SEEK_STEP);
+  if (btnBack10) btnBack10.onclick = () => seekTo(getRealCurrentTime() - SEEK_STEP, 320);
+  if (btnFwd10) btnFwd10.onclick = () => seekTo(getRealCurrentTime() + SEEK_STEP, 320);
+  const stagePlayPause = $("stage-play-pause");
+  const stageBack10 = $("stage-back-10");
+  const stageFwd10 = $("stage-fwd-10");
+  if (stagePlayPause) {
+    stagePlayPause.onclick = (e) => {
+      e.stopPropagation();
+      if (videoEl.paused) videoEl.play().catch(() => {});
+      else videoEl.pause();
+      pokePlayerControls();
+    };
+  }
+  if (stageBack10) {
+    stageBack10.onclick = (e) => {
+      e.stopPropagation();
+      if (state.player.isLive) return;
+      seekTo(getRealCurrentTime() - SEEK_STEP, 320);
+      pokePlayerControls();
+    };
+  }
+  if (stageFwd10) {
+    stageFwd10.onclick = (e) => {
+      e.stopPropagation();
+      if (state.player.isLive) return;
+      seekTo(getRealCurrentTime() + SEEK_STEP, 320);
+      pokePlayerControls();
+    };
+  }
   btnNextEp.onclick = () => goToNextEpisode();
 
   btnMute.onclick = () => {
@@ -3390,8 +3668,8 @@
     } else if (state.player.active) {
       pokePlayerControls();
       if (e.key === " ") { e.preventDefault(); btnPlayPause.click(); }
-      else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(getRealCurrentTime() + SEEK_STEP); showGestureToast(`+${SEEK_STEP}s`); }
-      else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(getRealCurrentTime() - SEEK_STEP); showGestureToast(`−${SEEK_STEP}s`); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); seekTo(getRealCurrentTime() + SEEK_STEP, 320); showGestureToast(`+${SEEK_STEP}s`); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); seekTo(getRealCurrentTime() - SEEK_STEP, 320); showGestureToast(`−${SEEK_STEP}s`); }
       else if (e.key === "ArrowUp") {
         e.preventDefault();
         videoEl.volume = clampVolume(videoEl.volume + 0.05);
@@ -3574,7 +3852,7 @@
             <span class="cast-device-name">${esc(dev.name)}</span>
             <span class="md-tv-chip ${esc(dev.type)}"><span class="ms">${iconName}</span>${typeLabel}</span>
           </div>
-          <div class="cast-device-meta">${esc(dev.model || typeLabel)} · ${esc(dev.host)}${rokuExtra}</div>
+          <div class="cast-device-meta">${esc(dev.profileLabel || dev.model || typeLabel)} · ${esc(dev.host)}${rokuExtra}</div>
         </div>
         <div class="cast-device-actions">
           ${dev.type === "roku" && dev.needsMediaAssistant ? '<button type="button" class="md-tonal-btn md-btn-sm roku-install-btn" title="Abre Media Assistant en tu Roku para instalarla en 1 clic"><span class="ms">download</span>Instalar App</button>' : ""}
@@ -3624,32 +3902,53 @@
 
   async function sendToTv(device, payload) {
     const nonce = ++state.cast.opNonce;
-    showToast(`Preparando transmisión para ${device.name}...`);
+    const isLive = !!(payload && payload.isLive);
+    showToast(isLive ? `Sintonizando ${payload.title || "canal"} en ${device.name}...` : `Preparando transmisión para ${device.name}...`);
     try {
-      const r = await fetch("/api/cast/play", {
+      const endpoint = isLive ? "/api/cast/play-live" : "/api/cast/play";
+      const reqBody = isLive
+        ? {
+            host: device.host,
+            port: device.port,
+            type: device.type,
+            dmrPath: device.dmrPath || "",
+            deviceName: device.name,
+            model: device.model || "",
+            profileId: device.profileId || "",
+            channelCode: payload.channelCode,
+            channels: payload.channels || [],
+            channelIndex: payload.channelIndex,
+            title: payload.title || "TV en Vivo",
+            poster: payload.poster || "",
+            maxHeight: payload.maxHeight || 0,
+          }
+        : {
+            host: device.host,
+            port: device.port,
+            type: device.type,
+            dmrPath: device.dmrPath || "",
+            deviceName: device.name,
+            model: device.model || "",
+            profileId: device.profileId || "",
+            contentId: payload.contentId,
+            seriesId: payload.seriesId || "",
+            episodes: payload.episodes || [],
+            seasons: payload.seasons || [],
+            epIndex: payload.epIndex,
+            autoNext: payload.autoNext !== false,
+            title: payload.title || "JellyTV",
+            subtitle: payload.subtitle || "",
+            poster: payload.poster || "",
+            duration: payload.duration || 0,
+            start: Math.floor(payload.start || 0),
+            audio: payload.audio !== undefined ? payload.audio : "",
+            subIndex: payload.subIndex !== undefined ? payload.subIndex : -1,
+            maxHeight: payload.maxHeight || 0,
+          };
+      const r = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          host: device.host,
-          port: device.port,
-          type: device.type,
-          dmrPath: device.dmrPath || "",
-          deviceName: device.name,
-          contentId: payload.contentId,
-          seriesId: payload.seriesId || "",
-          episodes: payload.episodes || [],
-          seasons: payload.seasons || [],
-          epIndex: payload.epIndex,
-          autoNext: payload.autoNext !== false,
-          title: payload.title || "JellyTV",
-          subtitle: payload.subtitle || "",
-          poster: payload.poster || "",
-          duration: payload.duration || 0,
-          start: Math.floor(payload.start || 0),
-          audio: payload.audio !== undefined ? payload.audio : "",
-          subIndex: payload.subIndex !== undefined ? payload.subIndex : -1,
-          maxHeight: payload.maxHeight || 0,
-        }),
+        body: JSON.stringify(reqBody),
       }).then((x) => x.json());
       if (nonce !== state.cast.opNonce) return;
       if (r && r.cancelled) return;
@@ -3668,9 +3967,12 @@
 
   async function sendCastControl(action, value) {
     const isStop = action === "stop";
-    const isReload = isStop || action === "nextEpisode" || action === "prevEpisode" || action === "audio" || action === "quality";
+    const isReload = isStop || action === "seek" || action === "nextEpisode" || action === "prevEpisode" || action === "audio" || action === "quality";
     const nonce = isReload ? ++state.cast.opNonce : state.cast.opNonce;
     if (isStop) {
+      if (state.cast.seekTimer) { clearTimeout(state.cast.seekTimer); state.cast.seekTimer = null; }
+      state.cast.pendingSeekTarget = null;
+      state.cast.seekingInFlight = false;
       if (state.cast.pollTimer) {
         clearInterval(state.cast.pollTimer);
         state.cast.pollTimer = null;
@@ -3685,12 +3987,45 @@
         body: JSON.stringify({ action, value }),
       }).then((x) => x.json());
       if (nonce !== state.cast.opNonce) return;
+      if (action === "seek") state.cast.seekingInFlight = false;
       if (r && r.cancelled) return;
       if (r && r.status) updateCastDock(r.status);
       else if (r && !r.ok) showToast(r.error || "Error controlando TV");
     } catch (e) {
       if (nonce !== state.cast.opNonce) return;
+      if (action === "seek") state.cast.seekingInFlight = false;
       showToast("Error controlando TV: " + e.message);
+    }
+  }
+
+  function queueCastSeek(targetOrDelta, isRelative) {
+    const st = state.cast.status;
+    if (!st || !st.active) return;
+    const base = state.cast.pendingSeekTarget != null ? state.cast.pendingSeekTarget : (st.currentTime || 0);
+    const dur = Math.floor(st.duration || 0);
+    let target = Math.floor(isRelative ? base + targetOrDelta : targetOrDelta);
+    if (dur > 2) target = Math.min(dur - 2, target);
+    target = Math.max(0, target);
+
+    state.cast.pendingSeekTarget = target;
+    dockTimeCur.textContent = formatTime(target);
+    dockSeek.value = String(target);
+    syncSliderFill(dockSeek);
+    dockSub.textContent = `Saltando a ${formatTime(target)}...`;
+
+    if (state.cast.seekTimer) clearTimeout(state.cast.seekTimer);
+    const commit = () => {
+      state.cast.seekTimer = null;
+      const dest = state.cast.pendingSeekTarget;
+      state.cast.pendingSeekTarget = null;
+      if (dest == null) return;
+      state.cast.seekingInFlight = true;
+      sendCastControl("seek", dest);
+    };
+    if (isRelative) {
+      state.cast.seekTimer = setTimeout(commit, 420);
+    } else {
+      commit();
     }
   }
 
@@ -3739,9 +4074,12 @@
       miniPoster.classList.add("hidden");
     }
 
+    const seekBusy = state.cast.seekingDrag || state.cast.pendingSeekTarget != null || state.cast.seekingInFlight;
     dockDeviceText.textContent = `${brand} · ${dev.name || dev.host}`;
     dockTitle.textContent = status.title || "Reproduciendo en TV";
-    dockSub.textContent = [status.subtitle, status.upNextStatus || stateTxt, status.modeLabel, status.error].filter(Boolean).join(" · ");
+    if (!seekBusy) {
+      dockSub.textContent = [status.subtitle, status.upNextStatus || stateTxt, status.modeLabel, status.error].filter(Boolean).join(" · ");
+    }
 
     miniTitle.textContent = status.title || "Reproduciendo";
     miniSub.textContent = [status.subtitle, dev.name || brand].filter(Boolean).join(" · ");
@@ -3751,14 +4089,19 @@
     miniPlayIcon.textContent = paused ? "play_arrow" : "pause";
     if (miniEq) miniEq.classList.toggle("paused", paused || status.playerState === "BUFFERING");
 
+    const isLive = !!status.isLive;
     const isSeries = !!status.isSeries;
     dockPrevEp.classList.toggle("hidden", !status.hasPrevEpisode);
     dockNextEp.classList.toggle("hidden", !status.hasNextEpisode);
     miniNextEp.classList.toggle("hidden", !status.hasNextEpisode);
     if (status.nextEpisodeTitle) {
-      dockNextEp.title = `Siguiente: ${status.nextEpisodeTitle}`;
-      miniNextEp.title = `Siguiente: ${status.nextEpisodeTitle}`;
-      dockUpNextBadge.textContent = `Siguiente: ${status.nextEpisodeTitle}`;
+      const nextPrefix = isLive ? "Siguiente canal: " : "Siguiente: ";
+      dockNextEp.title = `${nextPrefix}${status.nextEpisodeTitle}`;
+      miniNextEp.title = `${nextPrefix}${status.nextEpisodeTitle}`;
+      dockUpNextBadge.textContent = isLive ? `EN VIVO · Sig: ${status.nextEpisodeTitle}` : `Siguiente: ${status.nextEpisodeTitle}`;
+      dockUpNextBadge.classList.remove("hidden");
+    } else if (isLive) {
+      dockUpNextBadge.textContent = "EN VIVO";
       dockUpNextBadge.classList.remove("hidden");
     } else {
       dockUpNextBadge.classList.add("hidden");
@@ -3774,12 +4117,22 @@
 
     const cur = Math.max(0, Math.floor(status.currentTime || 0));
     const tot = Math.max(cur + 60, Math.floor(status.duration || 0));
-    dockTimeCur.textContent = formatTime(cur);
-    dockTimeTot.textContent = status.duration > 0 ? formatTime(status.duration) : "--:--";
-    if (!state.cast.seekingDrag) {
-      dockSeek.max = String(Math.max(1, tot));
-      dockSeek.value = String(Math.min(tot, cur));
+    if (isLive) {
+      dockTimeCur.textContent = "EN VIVO";
+      dockTimeTot.textContent = "LIVE";
+      dockSeek.disabled = true;
+      dockSeek.max = "1";
+      dockSeek.value = "1";
       syncSliderFill(dockSeek);
+    } else {
+      dockSeek.disabled = false;
+      if (!seekBusy) {
+        dockTimeCur.textContent = formatTime(cur);
+        dockSeek.max = String(Math.max(1, tot));
+        dockSeek.value = String(Math.min(tot, cur));
+        syncSliderFill(dockSeek);
+      }
+      dockTimeTot.textContent = status.duration > 0 ? formatTime(status.duration) : "--:--";
     }
     if (miniProgressFill) {
       const pct = status.duration > 0 ? Math.min(100, Math.round((cur / status.duration) * 100)) : 0;
@@ -3954,14 +4307,8 @@
 
   const dockBack10 = $("dock-back-10");
   const dockFwd10 = $("dock-fwd-10");
-  if (dockBack10) dockBack10.onclick = () => {
-    const cur = (state.cast.status && state.cast.status.currentTime) || 0;
-    sendCastControl("seek", Math.max(0, cur - SEEK_STEP));
-  };
-  if (dockFwd10) dockFwd10.onclick = () => {
-    const cur = (state.cast.status && state.cast.status.currentTime) || 0;
-    sendCastControl("seek", cur + SEEK_STEP);
-  };
+  if (dockBack10) dockBack10.onclick = () => queueCastSeek(-SEEK_STEP, true);
+  if (dockFwd10) dockFwd10.onclick = () => queueCastSeek(SEEK_STEP, true);
   $("dock-stop").onclick = () => sendCastControl("stop");
 
   dockSeek.addEventListener("input", () => {
@@ -3971,7 +4318,7 @@
   });
   dockSeek.addEventListener("change", () => {
     state.cast.seekingDrag = false;
-    sendCastControl("seek", Number(dockSeek.value));
+    queueCastSeek(Number(dockSeek.value), false);
   });
   dockVol.addEventListener("input", () => syncSliderFill(dockVol));
   dockVol.addEventListener("change", () => sendCastControl("volume", Number(dockVol.value)));

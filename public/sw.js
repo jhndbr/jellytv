@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE_NAME = "jellytv-shell-v4";
+const CACHE_NAME = "jellytv-shell-v5";
 const CORE_ASSETS = [
   "/",
   "/index.html",
@@ -12,6 +12,7 @@ const CORE_ASSETS = [
   "/fonts/Roboto-latin.woff2",
   "/vendor/hls.min.js",
   "/manifest.json",
+  "/icons/brand-icon.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
   "/icons/apple-touch-icon.png",
@@ -40,22 +41,23 @@ self.addEventListener("fetch", (event) => {
   // No interceptar APIs, streaming, subtítulos ni HLS
   if (/^\/(?:api|hls|hls-cast|stream|dlna-stream|sub|sub-srt)(?:\/|$)/.test(url.pathname)) return;
 
-  // Navegación (SPA): red primero, caché shell como respaldo offline
-  if (req.mode === "navigate") {
+  // Navegación (SPA) y código principal (HTML/CSS/JS): red primero para reflejar cambios al instante
+  if (req.mode === "navigate" || /\.(?:html|css|js|json)$/.test(url.pathname) || url.pathname === "/") {
     event.respondWith(
       fetch(req).then((res) => {
         if (res && res.ok) {
           const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", copy)).catch(() => {});
+          const key = req.mode === "navigate" ? "/index.html" : req;
+          caches.open(CACHE_NAME).then((cache) => cache.put(key, copy)).catch(() => {});
         }
         return res;
-      }).catch(() => caches.match("/index.html").then((r) => r || caches.match("/")))
+      }).catch(() => caches.match(req.mode === "navigate" ? "/index.html" : req))
     );
     return;
   }
 
-  // Estáticos locales: caché primero con revalidación en segundo plano
-  const cacheable = /\.(?:css|js|woff2|png|svg|json)$/.test(url.pathname) || url.pathname === "/";
+  // Fuentes e iconos: caché primero con revalidación en segundo plano
+  const cacheable = /\.(?:woff2|png|svg|ico)$/.test(url.pathname);
   if (!cacheable) return;
 
   event.respondWith(

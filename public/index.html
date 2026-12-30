@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0e1018">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f5f6fa" media="(prefers-color-scheme: light)">
   <title>JellyTV — Cine, Series & Cast a TV</title>
   <meta name="description" content="Explora películas y series y envía la reproducción a tu Google TV, Samsung Smart TV o Roku desde tu red local.">
   <meta name="mobile-web-app-capable" content="yes">
@@ -28,7 +29,7 @@
         </button>
         <button type="button" class="md-brand" id="brand-btn" title="Ir al inicio">
           <span class="md-brand-mark">
-            <span class="ms filled">play_arrow</span>
+            <img src="/icons/brand-icon.png" alt="JellyTV">
           </span>
           <span class="md-brand-name">Jelly<span>TV</span></span>
         </button>
@@ -51,6 +52,10 @@
           <span class="md-rail-indicator"><span class="ms">live_tv</span></span>
           <span class="md-rail-label">Series</span>
         </button>
+        <button type="button" class="md-rail-item" data-view="livetv" title="TV en Vivo">
+          <span class="md-rail-indicator"><span class="ms">tv</span></span>
+          <span class="md-rail-label">TV en Vivo</span>
+        </button>
         <button type="button" class="md-rail-item" data-view="anime" title="Anime">
           <span class="md-rail-indicator"><span class="ms">animation</span></span>
           <span class="md-rail-label">Anime</span>
@@ -71,13 +76,6 @@
           <span class="md-rail-label">Mi Lista</span>
         </button>
       </nav>
-
-      <div class="md-rail-footer">
-        <button type="button" class="md-rail-item" id="theme-toggle-btn" title="Cambiar contraste de superficie (Oscuro / OLED)">
-          <span class="md-rail-indicator"><span class="ms" id="theme-toggle-icon">contrast</span></span>
-          <span class="md-rail-label" id="theme-toggle-label">OLED</span>
-        </button>
-      </div>
     </aside>
 
     <!-- Main Workspace Column -->
@@ -120,6 +118,7 @@
       <!-- Mobile Secondary Category & Unified Filter Ribbon -->
       <div class="md-mobile-subnav" id="mobile-subnav" aria-label="Secciones y filtros">
         <button type="button" class="md-filter-chip md-filter-toggle" data-action="filters"><span class="ms">tune</span>Filtros</button>
+        <button type="button" class="md-filter-chip" data-view="livetv"><span class="ms">tv</span>TV en Vivo</button>
         <button type="button" class="md-filter-chip" data-view="anime"><span class="ms">animation</span>Anime</button>
         <button type="button" class="md-filter-chip" data-view="kids"><span class="ms">child_care</span>Infantil</button>
         <button type="button" class="md-filter-chip" data-view="explore"><span class="ms">explore</span>Explorar A–Z</button>
@@ -211,6 +210,17 @@
 
     <div class="player-stage" id="player-stage">
       <video id="video" playsinline crossorigin="anonymous"></video>
+      <div class="player-stage-controls" id="player-stage-controls" aria-label="Controles rápidos">
+        <button type="button" class="stage-ctrl-btn" id="stage-back-10" title="Retroceder 10s" aria-label="Retroceder 10 segundos">
+          <span class="ms">replay_10</span>
+        </button>
+        <button type="button" class="stage-ctrl-btn stage-ctrl-primary" id="stage-play-pause" title="Reproducir / Pausar" aria-label="Reproducir o pausar">
+          <span class="ms filled" id="stage-play-pause-icon">play_arrow</span>
+        </button>
+        <button type="button" class="stage-ctrl-btn" id="stage-fwd-10" title="Adelantar 10s" aria-label="Adelantar 10 segundos">
+          <span class="ms">forward_10</span>
+        </button>
+      </div>
       <div id="player-loading" class="player-loading hidden">
         <div class="md-spinner"></div>
         <div id="player-loading-text">Preparando transmisión...</div>
@@ -257,10 +267,12 @@
           <button type="button" class="md-tonal-btn md-btn-sm hidden" id="btn-next-ep" title="Siguiente episodio">
             <span class="ms">skip_next</span><span>Siguiente</span>
           </button>
-          <button type="button" class="md-icon-btn" id="btn-mute" title="Silenciar (M)" aria-label="Silenciar">
-            <span class="ms" id="btn-mute-icon">volume_up</span>
-          </button>
-          <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="1" class="md-slider md-vol-slider" title="Volumen" aria-label="Volumen">
+          <div class="vol-control-wrap" id="vol-control-wrap">
+            <button type="button" class="md-icon-btn" id="btn-mute" title="Silenciar (M)" aria-label="Silenciar">
+              <span class="ms" id="btn-mute-icon">volume_up</span>
+            </button>
+            <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="1" class="md-slider md-vol-slider" title="Volumen" aria-label="Volumen">
+          </div>
         </div>
 
         <div class="controls-group">

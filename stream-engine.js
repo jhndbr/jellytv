@@ -23,14 +23,159 @@ var HAS_VAAPI = fs.existsSync("/dev/dri/renderD128");
 var HAS_FFPROBE = fs.existsSync("/usr/bin/ffprobe") || fs.existsSync("/usr/local/bin/ffprobe");
 
 var HLS_ROOT = "/tmp/jellytv-hls";
-var DLNA_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+var DLNA_FEATURES = "DLNA.ORG_PN=AVC_TS_HD_EU_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
+var DLNA_LIVE_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01500000000000000000000000000000";
 
 // Parámetros del scheduler JIT HLS (segmentos de 4s, arranque rápido, ventana acotada)
 var HLS_SEGMENT_SECONDS = 4;
-var HLS_INITIAL_CHUNK_SEC = 20;   // 5 segmentos iniciales (~20s)
+var HLS_INITIAL_CHUNK_SEC = 16;   // 4 segmentos iniciales (~16s)
 var HLS_CHUNK_SEC = 32;           // 8 segmentos por ventana bajo demanda
-var HLS_TARGET_AHEAD_SEC = 36;    // Mantener ~36s adelantados respecto a la reproducción
-var HLS_REFILL_THRESHOLD_SEC = 14; // Reponer cuando el colchón baje de 14s
+var HLS_TARGET_AHEAD_SEC = 44;    // Mantener ~44s adelantados respecto a la reproducción
+var HLS_REFILL_THRESHOLD_SEC = 20; // Reponer cuando el colchón baje de 20s
+
+// Perfiles de capacidad por dispositivo (evita transcodificar innecesariamente y protege TVs antiguas)
+var DEVICE_PROFILES = {
+  googletv: {
+    id: "googletv",
+    label: "Google TV / Android TV",
+    videoCodecs: { h264: true, hevc: true },
+    audioCodecs: { aac: true, ac3: true, eac3: true, mp3: true },
+    maxAudioChannels: 6,
+    supports10Bit: true,
+    supportsHdr: true,
+    maxHeight: 2160,
+    h264Level: "4.2",
+    vaapiLevel: "42",
+    h264Profile: "high",
+  },
+  chromecast_legacy: {
+    id: "chromecast_legacy",
+    label: "Chromecast Clásico",
+    videoCodecs: { h264: true },
+    audioCodecs: { aac: true, mp3: true },
+    maxAudioChannels: 2,
+    supports10Bit: false,
+    supportsHdr: false,
+    maxHeight: 1080,
+    h264Level: "4.1",
+    vaapiLevel: "41",
+    h264Profile: "high",
+  },
+  samsung_dlna: {
+    id: "samsung_dlna",
+    label: "Samsung Smart TV (DLNA)",
+    videoCodecs: { h264: true, hevc: true },
+    audioCodecs: { aac: true, ac3: true, eac3: true, mp3: true },
+    maxAudioChannels: 6,
+    supports10Bit: true,
+    supportsHdr: true,
+    maxHeight: 2160,
+    h264Level: "4.2",
+    vaapiLevel: "42",
+    h264Profile: "high",
+  },
+  dlna_generic: {
+    id: "dlna_generic",
+    label: "Smart TV DLNA",
+    videoCodecs: { h264: true },
+    audioCodecs: { aac: true, ac3: true, mp3: true },
+    maxAudioChannels: 6,
+    supports10Bit: false,
+    supportsHdr: false,
+    maxHeight: 1080,
+    h264Level: "4.1",
+    vaapiLevel: "41",
+    h264Profile: "high",
+  },
+  roku_4k: {
+    id: "roku_4k",
+    label: "Roku 4K / Moderno",
+    videoCodecs: { h264: true, hevc: true },
+    audioCodecs: { aac: true, ac3: true, eac3: true },
+    maxAudioChannels: 6,
+    supports10Bit: true,
+    supportsHdr: true,
+    maxHeight: 2160,
+    h264Level: "4.2",
+    vaapiLevel: "42",
+    h264Profile: "high",
+  },
+  roku_legacy: {
+    id: "roku_legacy",
+    label: "Roku HD",
+    videoCodecs: { h264: true },
+    audioCodecs: { aac: true },
+    maxAudioChannels: 2,
+    supports10Bit: false,
+    supportsHdr: false,
+    maxHeight: 1080,
+    h264Level: "4.1",
+    vaapiLevel: "41",
+    h264Profile: "high",
+  },
+  web: {
+    id: "web",
+    label: "Navegador Web",
+    videoCodecs: { h264: true },
+    audioCodecs: { aac: true },
+    maxAudioChannels: 2,
+    supports10Bit: false,
+    supportsHdr: false,
+    maxHeight: 0,
+    h264Level: "4.1",
+    vaapiLevel: "41",
+    h264Profile: "high",
+  },
+};
+
+function resolveDeviceProfile(deviceOrId) {
+  if (!deviceOrId) return DEVICE_PROFILES.web;
+  if (typeof deviceOrId === "string") {
+    return DEVICE_PROFILES[deviceOrId] || DEVICE_PROFILES.web;
+  }
+  if (deviceOrId.id && DEVICE_PROFILES[deviceOrId.id]) {
+    return DEVICE_PROFILES[deviceOrId.id];
+  }
+  if (deviceOrId.profileId && DEVICE_PROFILES[deviceOrId.profileId]) {
+    return DEVICE_PROFILES[deviceOrId.profileId];
+  }
+  var type = String(deviceOrId.type || "").toLowerCase();
+  var text = (String(deviceOrId.model || "") + " " + String(deviceOrId.name || "")).toLowerCase();
+  if (type === "chromecast") {
+    // Chromecast 1/2/3 sin Google TV ni Ultra
+    if (/chromecast\s*(1|2|3|gen|hd\b)?$/i.test(text.trim()) && !/ultra|google\s*tv|android|sabrina|boreal|shield|bravia|tcl|hisense|xiaomi|mi\s*box|onn/i.test(text)) {
+      return DEVICE_PROFILES.chromecast_legacy;
+    }
+    return DEVICE_PROFILES.googletv;
+  }
+  if (type === "dlna") {
+    if (/samsung|tizen|qled|crystal|oled|the\s*frame|au\d|bu\d|cu\d|du\d|tu\d|ru\d|nu\d/i.test(text)) {
+      return DEVICE_PROFILES.samsung_dlna;
+    }
+    return DEVICE_PROFILES.dlna_generic;
+  }
+  if (type === "roku") {
+    if (/4k|ultra|premiere|streambar|stick\+|plus|pro|os\s*(1[1-9]|[2-9]\d)/i.test(text)) {
+      return DEVICE_PROFILES.roku_4k;
+    }
+    return DEVICE_PROFILES.roku_legacy;
+  }
+  return DEVICE_PROFILES.web;
+}
+
+// Observabilidad: ring buffer de sesiones y eventos de reproducción/transcodificación
+var playbackLogs = [];
+var MAX_PLAYBACK_LOGS = 50;
+
+function logPlaybackEvent(evt) {
+  if (!evt || typeof evt !== "object") return;
+  playbackLogs.unshift(Object.assign({ at: new Date().toISOString() }, evt));
+  if (playbackLogs.length > MAX_PLAYBACK_LOGS) playbackLogs.length = MAX_PLAYBACK_LOGS;
+}
+
+function getPlaybackLogs() {
+  return playbackLogs.slice();
+}
 
 var VAAPI_HW_DECODE_CODECS = {
   h264: true,
@@ -131,11 +276,11 @@ function probeStream(inputUrl, cb) {
     "-print_format", "json",
     "-show_format",
     "-show_streams",
-    "-probesize", "1500K",
-    "-analyzeduration", "1500000",
+    "-probesize", "512K",
+    "-analyzeduration", "500000",
   ];
   if (/^https?:\/\//i.test(inputUrl)) {
-    args.push("-rw_timeout", "6000000");
+    args.push("-rw_timeout", "4500000");
     if (/^https:/i.test(inputUrl)) args.push("-tls_verify", "0");
   }
   args.push(inputUrl);
@@ -159,7 +304,7 @@ function probeStream(inputUrl, cb) {
   var timer = setTimeout(function () {
     try { proc.kill("SIGKILL"); } catch (e) {}
     fin(null);
-  }, 4800);
+  }, 3500);
 
   proc.stdout.on("data", function (c) {
     if (out.length < 262144) out += c.toString("utf8");
@@ -223,48 +368,86 @@ function probeStream(inputUrl, cb) {
 // ============================================================================
 // 2. DECISIONES INDEPENDIENTES DE VIDEO Y AUDIO + PLANES VA-API / CPU
 // ============================================================================
-function canDirectCopy(entry, maxHeight) {
-  if (maxHeight && Number(maxHeight) > 0) {
-    if (!entry.height || entry.height > Number(maxHeight)) return false;
+function explainTranscodeReason(entry, maxHeight, profile) {
+  var prof = resolveDeviceProfile(profile);
+  var effMaxH = Number(maxHeight) || 0;
+  if (prof.maxHeight > 0 && (!effMaxH || prof.maxHeight < effMaxH)) {
+    effMaxH = prof.maxHeight;
   }
-  if (entry.is10Bit || entry.isHdr) return false;
-  if (entry.videoCodec) {
-    return entry.videoCodec === "h264";
+  if (effMaxH > 0 && entry && entry.height && entry.height > effMaxH) {
+    return "resolución " + entry.height + "p > " + effMaxH + "p";
   }
-  return !entry.isHevc;
+  if (entry && entry.isHdr && !prof.supportsHdr) return "HDR->SDR";
+  if (entry && entry.is10Bit && !prof.supports10Bit) return "10-bit->8-bit";
+  var codec = String((entry && entry.videoCodec) || (entry && entry.isHevc ? "hevc" : "h264")).toLowerCase();
+  if (codec && !(prof.videoCodecs && prof.videoCodecs[codec])) {
+    return "códec " + codec + " no soportado por " + prof.label;
+  }
+  return "";
 }
 
-function canDirectCopyAudio(entry, audioIdx) {
+function canDirectCopy(entry, maxHeight, profile) {
+  var prof = resolveDeviceProfile(profile);
+  var effMaxH = Number(maxHeight) || 0;
+  if (prof.maxHeight > 0 && (!effMaxH || prof.maxHeight < effMaxH)) {
+    effMaxH = prof.maxHeight;
+  }
+  if (effMaxH > 0) {
+    if (!entry.height || entry.height > effMaxH) return false;
+  }
+  if (entry.isHdr && !prof.supportsHdr) return false;
+  if (entry.is10Bit && !prof.supports10Bit) return false;
+  if (entry.videoCodec) {
+    return !!(prof.videoCodecs && prof.videoCodecs[entry.videoCodec]);
+  }
+  if (entry.isHevc) {
+    return !!(prof.videoCodecs && prof.videoCodecs.hevc);
+  }
+  return true;
+}
+
+function canDirectCopyAudio(entry, audioIdx, profile) {
+  var prof = resolveDeviceProfile(profile);
   var tracks = entry && Array.isArray(entry.audioTracks) ? entry.audioTracks : [];
   var track = tracks[Math.max(0, Number(audioIdx) || 0)];
   if (!track || !track.codec) return false;
-  if (track.codec !== "aac") return false;
-  if (!track.channels || track.channels > 2) return false;
+  if (!(prof.audioCodecs && prof.audioCodecs[track.codec])) return false;
+  var maxCh = prof.maxAudioChannels || 2;
+  if (!track.channels || track.channels > maxCh) return false;
   if (track.sampleRate && (track.sampleRate < 22050 || track.sampleRate > 48000)) return false;
   return true;
 }
 
 function buildPlans(entry, opts) {
-  var maxHeight = Number(opts && opts.maxHeight) || 0;
+  var profile = resolveDeviceProfile(opts && opts.deviceProfile);
+  var requestedMaxH = Number(opts && opts.maxHeight) || 0;
+  var effectiveMaxH = requestedMaxH;
+  if (profile.maxHeight > 0 && (!effectiveMaxH || profile.maxHeight < effectiveMaxH)) {
+    // Solo capar altura si el contenido excede el límite del perfil o no conocemos la altura en dispositivos legacy
+    if (!entry || !entry.height || entry.height > profile.maxHeight) {
+      effectiveMaxH = profile.maxHeight;
+    }
+  }
   var forceTranscode = !!(opts && opts.forceTranscode);
-  var allowCopy = !forceTranscode && canDirectCopy(entry, maxHeight);
+  var allowCopy = !forceTranscode && canDirectCopy(entry, requestedMaxH, profile);
   var codec = String((entry && entry.videoCodec) || "").toLowerCase();
   var canHwDecode = HAS_VAAPI && (!codec || !!VAAPI_HW_DECODE_CODECS[codec]);
+  var needTonemap = !!(entry && entry.isHdr && !profile.supportsHdr);
   var plans = [];
 
   if (allowCopy) {
-    plans.push({ transcode: false, useVaapi: false, hwDecode: false, tonemap: false, maxHeight: 0 });
+    plans.push({ transcode: false, useVaapi: false, hwDecode: false, tonemap: false, maxHeight: 0, profile: profile });
   }
   if (HAS_VAAPI) {
     if (canHwDecode) {
-      if (entry && entry.isHdr) {
-        plans.push({ transcode: true, useVaapi: true, hwDecode: true, tonemap: true, maxHeight: maxHeight });
+      if (needTonemap) {
+        plans.push({ transcode: true, useVaapi: true, hwDecode: true, tonemap: true, maxHeight: effectiveMaxH, profile: profile });
       }
-      plans.push({ transcode: true, useVaapi: true, hwDecode: true, tonemap: false, maxHeight: maxHeight });
+      plans.push({ transcode: true, useVaapi: true, hwDecode: true, tonemap: false, maxHeight: effectiveMaxH, profile: profile });
     }
-    plans.push({ transcode: true, useVaapi: true, hwDecode: false, tonemap: false, maxHeight: maxHeight });
+    plans.push({ transcode: true, useVaapi: true, hwDecode: false, tonemap: false, maxHeight: effectiveMaxH, profile: profile });
   }
-  plans.push({ transcode: true, useVaapi: false, hwDecode: false, tonemap: false, maxHeight: maxHeight });
+  plans.push({ transcode: true, useVaapi: false, hwDecode: false, tonemap: false, maxHeight: effectiveMaxH, profile: profile });
   return plans;
 }
 
@@ -274,8 +457,8 @@ function pushCommonInputArgs(args, inputUrl, opts) {
     "-loglevel", "warning",
     "-nostdin",
     "-fflags", "+genpts+discardcorrupt",
-    "-probesize", "1500K",
-    "-analyzeduration", "1500000"
+    "-probesize", "512K",
+    "-analyzeduration", "500000"
   );
   if (/^https?:\/\//i.test(inputUrl)) {
     args.push("-rw_timeout", "15000000");
@@ -306,10 +489,16 @@ function resolveVideoBitrate(effectiveHeight) {
 }
 
 function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
+  var prof = resolveDeviceProfile(plan && plan.profile);
   if (!plan.transcode) {
     args.push("-c:v", "copy");
     if (forTsOrHls) {
-      args.push("-bsf:v", "h264_mp4toannexb");
+      var vCodec = String((entry && entry.videoCodec) || (entry && entry.isHevc ? "hevc" : "h264")).toLowerCase();
+      if (vCodec === "hevc" || vCodec === "h265") {
+        args.push("-bsf:v", "hevc_mp4toannexb");
+      } else if (!vCodec || vCodec === "h264") {
+        args.push("-bsf:v", "h264_mp4toannexb");
+      }
     }
     return;
   }
@@ -328,8 +517,6 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
         vfParts.push("scale_vaapi=w=-2:h=" + maxH + ":format=nv12");
       } else if (entry && (entry.is10Bit || entry.isHdr)) {
         vfParts.push("scale_vaapi=format=nv12");
-      } else {
-        vfParts.push("scale_vaapi=format=nv12");
       }
     } else {
       var uploadFmt = entry && entry.is10Bit ? "p010" : "nv12";
@@ -344,7 +531,7 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
     args.push(
       "-c:v", "h264_vaapi",
       "-profile:v", "main",
-      "-level", "41",
+      "-level", prof.vaapiLevel || "41",
       "-rc_mode", "VBR",
       "-b:v", br.bitrate,
       "-maxrate", br.maxrate,
@@ -361,14 +548,14 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
       args.push("-pix_fmt", "yuv420p");
     }
     args.push(
-      "-threads", "2",
+      "-threads", "0",
       "-c:v", "libx264",
-      "-preset", "veryfast",
-      "-crf", "22",
+      "-preset", "superfast",
+      "-crf", "23",
       "-maxrate", br.maxrate,
       "-bufsize", br.bufsize,
-      "-profile:v", "high",
-      "-level", "4.1",
+      "-profile:v", prof.h264Profile || "high",
+      "-level", prof.h264Level || "4.1",
       "-g", "240",
       "-keyint_min", "48",
       "-sc_threshold", "0"
@@ -377,8 +564,8 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   }
 }
 
-function pushAudioEncodeArgs(args, entry, audioIdx, videoCopied) {
-  if (canDirectCopyAudio(entry, audioIdx)) {
+function pushAudioEncodeArgs(args, entry, audioIdx, videoCopied, profile) {
+  if (canDirectCopyAudio(entry, audioIdx, profile)) {
     args.push("-c:a", "copy", "-max_muxing_queue_size", "2048");
     return false;
   }
@@ -396,12 +583,18 @@ function pushAudioEncodeArgs(args, entry, audioIdx, videoCopied) {
   return true;
 }
 
-function formatPlanLabel(plan, audioCopied) {
+function formatPlanLabel(plan, audioCopied, entry, audioIdx) {
+  var vCodec = String((entry && entry.videoCodec) || (entry && entry.isHevc ? "hevc" : "h264")).toUpperCase();
   var videoLabel = plan.transcode
     ? (plan.useVaapi ? (plan.hwDecode ? "VA-API HW" : "VA-API") : "CPU H.264") +
+      (plan.tonemap ? " HDR→SDR" : "") +
       (plan.maxHeight ? " " + plan.maxHeight + "p" : "")
-    : "Direct Copy";
-  return audioCopied ? videoLabel + " + AAC Copy" : videoLabel;
+    : "Direct Copy" + (vCodec === "HEVC" ? " HEVC" : "");
+  if (!audioCopied) return videoLabel;
+  var tracks = entry && Array.isArray(entry.audioTracks) ? entry.audioTracks : [];
+  var tr = tracks[Math.max(0, Number(audioIdx) || 0)];
+  var aTag = tr && tr.codec ? tr.codec.toUpperCase() + (tr.channels >= 6 ? " 5.1" : "") : "Audio";
+  return videoLabel + " + " + aTag + " Copy";
 }
 
 // ============================================================================
@@ -554,7 +747,7 @@ function scheduleNextChunk(sess, onReady) {
 
   var plan = sess.plans[sess.planIdx];
   var isInitial = sess.nextSegIndex === 0;
-  var useContinuous = !plan.transcode || sess.ownerKey === "cast" || !!sess.opts.continuous;
+  var useContinuous = !plan.transcode || !!sess.opts.continuous;
   var chunkDur = useContinuous ? 0 : (isInitial ? HLS_INITIAL_CHUNK_SEC : HLS_CHUNK_SEC);
   var chunkSeq = sess.chunkSeq++;
   var chunkDir = path.join(sess.hlsDir, "chunk_" + chunkSeq);
@@ -574,7 +767,7 @@ function scheduleNextChunk(sess, onReady) {
     audio: sess.opts.audio || 0,
   });
   pushVideoEncodeArgs(args, plan, true, sess.entry);
-  var reencodedAudio = pushAudioEncodeArgs(args, sess.entry, sess.opts.audio || 0, !plan.transcode);
+  var reencodedAudio = pushAudioEncodeArgs(args, sess.entry, sess.opts.audio || 0, !plan.transcode, plan.profile);
   args.push(
     "-avoid_negative_ts", "make_zero",
     "-f", "hls",
@@ -588,11 +781,25 @@ function scheduleNextChunk(sess, onReady) {
     path.join(chunkDir, "chunk.m3u8")
   );
 
-  sess.modeLabel = formatPlanLabel(plan, !reencodedAudio);
+  sess.modeLabel = formatPlanLabel(plan, !reencodedAudio, sess.entry, sess.opts.audio || 0);
   if (isInitial) {
-    console.log("[hls] " + sess.modeLabel + (useContinuous ? " [continuo]" : " [JIT]") +
+    var prof = resolveDeviceProfile(plan.profile);
+    var reason = plan.transcode ? (explainTranscodeReason(sess.entry, sess.opts.maxHeight, prof) || (sess.opts.forceTranscode ? "fallback transcode" : "transcode")) : "direct";
+    console.log("[hls] " + sess.modeLabel + " [" + prof.id + "]" + (useContinuous ? " [continuo]" : " [JIT]") +
       " id=" + sess.hlsId + " owner=" + (sess.ownerKey || "anon") +
-      " audio=" + (sess.opts.audio || 0) + (chunkStart > 0 ? " start=" + Math.floor(chunkStart) + "s" : ""));
+      " audio=" + (sess.opts.audio || 0) + (chunkStart > 0 ? " start=" + Math.floor(chunkStart) + "s" : "") +
+      " reason=" + reason);
+    logPlaybackEvent({
+      kind: "hls",
+      owner: sess.ownerKey || "anon",
+      profile: prof.id,
+      mode: sess.modeLabel,
+      reason: reason,
+      videoCodec: (sess.entry && sess.entry.videoCodec) || "",
+      height: (sess.entry && sess.entry.height) || 0,
+      isHdr: !!(sess.entry && sess.entry.isHdr),
+      is10Bit: !!(sess.entry && sess.entry.is10Bit),
+    });
   }
 
   var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -607,8 +814,9 @@ function scheduleNextChunk(sess, onReady) {
   sess.chunkInFlight = chunk;
 
   var readyNotified = !onReady;
-  var firstSegAt = 0;
-  var deadline = Date.now() + 22000;
+  var startedAt = Date.now();
+  var deadline = startedAt + 14000;
+  var minInitialSegs = sess.opts && sess.opts.ownerKey === "cast" ? 2 : 1;
 
   function notifyReady(err, ended) {
     if (readyNotified) return;
@@ -625,19 +833,16 @@ function scheduleNextChunk(sess, onReady) {
 
   chunk.pollTimer = setInterval(function () {
     if (chunk.aborted || sess.closed) return;
-    var res = ingestChunkSegments(sess, chunk);
-    if (isInitial && sess.segments.length > 0) {
-      if (!firstSegAt) firstSegAt = Date.now();
-      if (sess.segments.length >= 2 || res.ended || Date.now() - firstSegAt > 2500) {
-        notifyReady(null, false);
-      }
+    ingestChunkSegments(sess, chunk);
+    if (isInitial && (sess.segments.length >= minInitialSegs || (sess.segments.length >= 1 && Date.now() - startedAt > 2500))) {
+      notifyReady(null, false);
     }
     if (!readyNotified && Date.now() > deadline) {
       abortChunk(chunk);
       if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
       notifyReady(new Error("Timeout iniciando chunk HLS"));
     }
-  }, 150);
+  }, 90);
 
   ff.on("error", function (err) {
     if (chunk.aborted) return;
@@ -804,13 +1009,15 @@ function serveHlsFile(hlsId, filename, req, res) {
   var sess = hlsSessions[hlsId];
   if (sess) {
     sess.lastAccessAt = Date.now();
-    var segMatch = /^seg_(\d+)\.ts$/i.exec(filename);
-    if (segMatch) {
-      var segIdx = parseInt(segMatch[1], 10);
-      if (segIdx > sess.lastRequestedSegIdx) sess.lastRequestedSegIdx = segIdx;
-      maybeScheduleMore(sess);
-    } else if (/\.m3u8$/i.test(filename)) {
-      maybeScheduleMore(sess);
+    if (!sess.isLive) {
+      var segMatch = /^seg_(\d+)\.ts$/i.exec(filename);
+      if (segMatch) {
+        var segIdx = parseInt(segMatch[1], 10);
+        if (segIdx > sess.lastRequestedSegIdx) sess.lastRequestedSegIdx = segIdx;
+        maybeScheduleMore(sess);
+      } else if (/\.m3u8$/i.test(filename)) {
+        maybeScheduleMore(sess);
+      }
     }
   }
 
@@ -902,7 +1109,11 @@ function streamDlnaTs(entry, req, res, callbacks) {
   }
 
   killActiveDlnaFf();
-  var plans = buildPlans(entry, { maxHeight: entry.maxHeight || 0 });
+  var plans = buildPlans(entry, {
+    maxHeight: entry.maxHeight || 0,
+    deviceProfile: entry.deviceProfile || "samsung_dlna",
+    forceTranscode: !!entry.forceTranscode,
+  });
   var closed = false;
   var currentFf = null;
   function killOwnDlna() {
@@ -934,9 +1145,19 @@ function streamDlnaTs(entry, req, res, callbacks) {
       audio: entry.audio || 0,
     });
     pushVideoEncodeArgs(args, plan, true, entry);
-    var reencodedAudio = pushAudioEncodeArgs(args, entry, entry.audio || 0, !plan.transcode);
-    var modeLabel = formatPlanLabel(plan, !reencodedAudio);
-    console.log("[dlna-ts] " + modeLabel + " audio=" + (entry.audio || 0) + (entry.start > 0 ? " start=" + entry.start + "s" : ""));
+    var reencodedAudio = pushAudioEncodeArgs(args, entry, entry.audio || 0, !plan.transcode, plan.profile);
+    var modeLabel = formatPlanLabel(plan, !reencodedAudio, entry, entry.audio || 0);
+    var prof = resolveDeviceProfile(plan.profile);
+    console.log("[dlna-ts] " + modeLabel + " [" + prof.id + "] audio=" + (entry.audio || 0) + (entry.start > 0 ? " start=" + entry.start + "s" : ""));
+    logPlaybackEvent({
+      kind: "dlna-ts",
+      owner: "cast",
+      profile: prof.id,
+      mode: modeLabel,
+      reason: plan.transcode ? explainTranscodeReason(entry, entry.maxHeight, prof) : "direct",
+      videoCodec: entry.videoCodec || "",
+      height: entry.height || 0,
+    });
     if (callbacks.onMode) callbacks.onMode(modeLabel);
     args.push("-avoid_negative_ts", "make_zero", "-flush_packets", "1", "-mpegts_flags", "+resend_headers", "-f", "mpegts", "pipe:1");
 
@@ -1100,6 +1321,317 @@ function streamWebMp4(entry, opts, req, res) {
 }
 
 // ============================================================================
+// 5B. MOTOR DE TV EN VIVO (HLS VENTANA DESLIZANTE + DLNA LIVE TS)
+// ============================================================================
+function startLiveHlsSession(inputUrl, opts, cb) {
+  opts = opts || {};
+  var ownerKey = opts.ownerKey || "";
+  if (ownerKey) stopOwnerHls(ownerKey);
+
+  var hlsId = crypto.randomBytes(8).toString("hex");
+  var outDir = path.join(HLS_ROOT, hlsId);
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+  } catch (e) {
+    return cb(e);
+  }
+
+  var profile = resolveDeviceProfile(opts.deviceProfile);
+  var forceTranscode = !!opts.forceTranscode;
+  var maxHeight = Number(opts.maxHeight) || 0;
+  if (profile.maxHeight > 0 && (!maxHeight || profile.maxHeight < maxHeight)) {
+    maxHeight = profile.maxHeight;
+  }
+
+  var livePlans = [];
+  if (!forceTranscode && (!maxHeight || maxHeight >= 1080)) {
+    livePlans.push({ transcode: false, useVaapi: false, hwDecode: false, maxHeight: 0, profile: profile });
+  }
+  if (HAS_VAAPI) {
+    livePlans.push({ transcode: true, useVaapi: true, hwDecode: true, maxHeight: maxHeight, profile: profile });
+    livePlans.push({ transcode: true, useVaapi: true, hwDecode: false, maxHeight: maxHeight, profile: profile });
+  }
+  livePlans.push({ transcode: true, useVaapi: false, hwDecode: false, maxHeight: maxHeight, profile: profile });
+
+  var aborted = false;
+  var cbCalled = false;
+  var sess = {
+    hlsId: hlsId,
+    ownerKey: ownerKey,
+    hlsDir: outDir,
+    isLive: true,
+    modeLabel: "",
+    segments: [],
+    generatedDuration: 0,
+    lastRequestedSegIdx: 0,
+    chunkInFlight: null,
+    createdAt: Date.now(),
+    lastAccessAt: Date.now(),
+    endedCleanly: false,
+    closed: false,
+  };
+
+  function finishCb(err, readySess) {
+    if (cbCalled) return;
+    cbCalled = true;
+    if (ownerKey && pendingOwnerHls[ownerKey] === pendingHandle) {
+      delete pendingOwnerHls[ownerKey];
+    }
+    cb(err, readySess);
+  }
+
+  var pendingHandle = {
+    abort: function () {
+      if (aborted) return;
+      aborted = true;
+      sess.closed = true;
+      if (sess.chunkInFlight) {
+        abortChunk(sess.chunkInFlight);
+        sess.chunkInFlight = null;
+      }
+      rmDirSafe(outDir);
+      finishCb(new Error("Sesión en vivo cancelada"));
+    },
+  };
+  if (ownerKey) pendingOwnerHls[ownerKey] = pendingHandle;
+
+  function tryPlan(idx) {
+    if (aborted || sess.closed) {
+      rmDirSafe(outDir);
+      return finishCb(new Error("Sesión en vivo cancelada"));
+    }
+    if (idx >= livePlans.length) {
+      rmDirSafe(outDir);
+      return finishCb(new Error("No se pudo iniciar la transmisión en vivo"));
+    }
+    var plan = livePlans[idx];
+    var args = [
+      "-hide_banner",
+      "-loglevel", "warning",
+      "-nostdin",
+      "-fflags", "+genpts+discardcorrupt+nobuffer",
+      "-probesize", "512K",
+      "-analyzeduration", "500000",
+    ];
+    if (/^https?:\/\//i.test(inputUrl)) {
+      args.push("-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4");
+      if (/^https:/i.test(inputUrl)) args.push("-tls_verify", "0");
+    }
+    if (plan.useVaapi) {
+      args.push("-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-filter_hw_device", "va");
+      if (plan.hwDecode) {
+        args.push("-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi");
+      }
+    }
+    args.push("-i", inputUrl, "-map", "0:v:0", "-map", "0:a:0?");
+    if (!plan.transcode) {
+      args.push("-c:v", "copy", "-c:a", "copy", "-max_muxing_queue_size", "2048");
+    } else {
+      pushVideoEncodeArgs(args, plan, true, { height: 0 });
+      args.push("-af", "aresample=async=1:min_hard_comp=0.100000", "-c:a", "aac", "-ac", "2", "-b:a", "160k", "-ar", "48000", "-max_muxing_queue_size", "2048");
+    }
+    args.push(
+      "-f", "hls",
+      "-hls_time", "3",
+      "-hls_list_size", "6",
+      "-hls_flags", "delete_segments+independent_segments+temp_file",
+      "-hls_delete_threshold", "3",
+      "-hls_segment_filename", path.join(outDir, "live_%05d.ts"),
+      path.join(outDir, "index.m3u8")
+    );
+
+    sess.modeLabel = plan.transcode
+      ? (plan.useVaapi ? "LIVE VA-API" : "LIVE CPU") + (plan.maxHeight ? " " + plan.maxHeight + "p" : "")
+      : "LIVE Direct Copy";
+    console.log("[hls-live] " + sess.modeLabel + " [" + profile.id + "] id=" + hlsId + " owner=" + (ownerKey || "anon"));
+    logPlaybackEvent({
+      kind: "hls-live",
+      owner: ownerKey || "anon",
+      profile: profile.id,
+      mode: sess.modeLabel,
+      reason: plan.transcode ? (forceTranscode ? "fallback transcode" : "transcode") : "direct",
+    });
+
+    var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
+    var chunk = { ff: ff, chunkDir: null, aborted: false, pollTimer: null };
+    sess.chunkInFlight = chunk;
+
+    var ready = false;
+    var deadline = Date.now() + 14000;
+    var m3u8Path = path.join(outDir, "index.m3u8");
+
+    ff.stderr.on("data", function (c) {
+      var line = String(c || "").trim();
+      if (line && !/deprecated pixel format|Skipping NAL unit/i.test(line)) {
+        console.log("[hls-live/ff]", line.slice(0, 200));
+      }
+    });
+
+    chunk.pollTimer = setInterval(function () {
+      if (chunk.aborted || sess.closed) return;
+      if (fs.existsSync(m3u8Path)) {
+        try {
+          var txt = fs.readFileSync(m3u8Path, "utf8");
+          var segs = (txt.match(/live_\d+\.ts/g) || []).length;
+          if (segs >= 1) {
+            ready = true;
+            clearInterval(chunk.pollTimer);
+            chunk.pollTimer = null;
+            hlsSessions[hlsId] = sess;
+            if (ownerKey) ownerToHls[ownerKey] = hlsId;
+            return finishCb(null, sess);
+          }
+        } catch (e) {}
+      }
+      if (!ready && Date.now() > deadline) {
+        abortChunk(chunk);
+        if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
+        rmDirSafe(outDir);
+        try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) {}
+        tryPlan(idx + 1);
+      }
+    }, 120);
+
+    ff.on("error", function () {
+      if (chunk.aborted) return;
+      if (chunk.pollTimer) { clearInterval(chunk.pollTimer); chunk.pollTimer = null; }
+      if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
+      if (!ready && !sess.closed) {
+        rmDirSafe(outDir);
+        try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) {}
+        return tryPlan(idx + 1);
+      }
+    });
+
+    ff.on("close", function () {
+      if (chunk.aborted) return;
+      if (chunk.pollTimer) { clearInterval(chunk.pollTimer); chunk.pollTimer = null; }
+      if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
+      if (!ready && !sess.closed) {
+        rmDirSafe(outDir);
+        try { fs.mkdirSync(outDir, { recursive: true }); } catch (e) {}
+        return tryPlan(idx + 1);
+      }
+    });
+  }
+
+  tryPlan(0);
+}
+
+function streamDlnaLiveTs(entry, req, res, callbacks) {
+  callbacks = callbacks || {};
+  var headers = {
+    "Content-Type": "video/mpeg",
+    "Accept-Ranges": "none",
+    "Cache-Control": "no-cache, no-store",
+    "Access-Control-Allow-Origin": "*",
+    "transferMode.dlna.org": "Streaming",
+    "contentFeatures.dlna.org": DLNA_LIVE_FEATURES,
+    Connection: "close",
+  };
+  if (req.method === "HEAD") {
+    res.writeHead(200, headers);
+    return res.end();
+  }
+
+  killActiveDlnaFf();
+  var profile = resolveDeviceProfile(entry.deviceProfile || "samsung_dlna");
+  var plans = [];
+  if (!entry.forceTranscode) {
+    plans.push({ transcode: false, useVaapi: false, hwDecode: false, maxHeight: 0, profile: profile });
+  }
+  if (HAS_VAAPI) {
+    plans.push({ transcode: true, useVaapi: true, hwDecode: true, maxHeight: entry.maxHeight || 0, profile: profile });
+  }
+  plans.push({ transcode: true, useVaapi: false, hwDecode: false, maxHeight: entry.maxHeight || 0, profile: profile });
+
+  var closed = false;
+  var currentFf = null;
+  function killOwn() {
+    if (currentFf) {
+      try { currentFf.kill("SIGKILL"); } catch (e) {}
+      if (activeDlnaFf === currentFf) activeDlnaFf = null;
+      currentFf = null;
+    }
+  }
+  res.on("close", function () {
+    if (!res.writableFinished) {
+      closed = true;
+      killOwn();
+    }
+  });
+
+  function tryPlan(idx) {
+    if (closed || res.writableEnded) return;
+    if (idx >= plans.length) {
+      if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
+      return res.end("Error streaming DLNA Live");
+    }
+    var plan = plans[idx];
+    var args = [
+      "-hide_banner", "-loglevel", "warning", "-nostdin",
+      "-fflags", "+genpts+discardcorrupt+nobuffer",
+      "-probesize", "512K", "-analyzeduration", "500000",
+    ];
+    if (/^https?:\/\//i.test(entry.proxyPath)) {
+      args.push("-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4");
+      if (/^https:/i.test(entry.proxyPath)) args.push("-tls_verify", "0");
+    }
+    if (plan.useVaapi) {
+      args.push("-init_hw_device", "vaapi=va:/dev/dri/renderD128", "-filter_hw_device", "va");
+      if (plan.hwDecode) args.push("-hwaccel", "vaapi", "-hwaccel_device", "va", "-hwaccel_output_format", "vaapi");
+    }
+    args.push("-i", entry.proxyPath, "-map", "0:v:0", "-map", "0:a:0?");
+    if (!plan.transcode) {
+      args.push("-c:v", "copy", "-c:a", "copy", "-max_muxing_queue_size", "2048");
+    } else {
+      pushVideoEncodeArgs(args, plan, true, { height: 0 });
+      args.push("-af", "aresample=async=1:min_hard_comp=0.100000", "-c:a", "aac", "-ac", "2", "-b:a", "160k", "-ar", "48000", "-max_muxing_queue_size", "2048");
+    }
+    args.push("-flush_packets", "1", "-mpegts_flags", "+resend_headers", "-f", "mpegts", "pipe:1");
+
+    var modeLabel = plan.transcode ? (plan.useVaapi ? "LIVE VA-API" : "LIVE CPU") : "LIVE Direct Copy";
+    if (callbacks.onMode) callbacks.onMode(modeLabel);
+    var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+    currentFf = ff;
+    activeDlnaFf = ff;
+
+    var sentBytes = false;
+    var retried = false;
+    var startTimer = setTimeout(function () {
+      if (!sentBytes && !closed) { try { ff.kill("SIGKILL"); } catch (e) {} }
+    }, 16000);
+
+    ff.stdout.on("data", function (chunk) {
+      if (closed) return;
+      if (!sentBytes) {
+        sentBytes = true;
+        clearTimeout(startTimer);
+        res.writeHead(200, headers);
+      }
+      if (!res.write(chunk)) {
+        ff.stdout.pause();
+        res.once("drain", function () { try { ff.stdout.resume(); } catch (e) {} });
+      }
+    });
+    ff.on("error", function () {
+      clearTimeout(startTimer);
+      if (activeDlnaFf === ff) activeDlnaFf = null;
+      if (!sentBytes && !retried && !closed) { retried = true; return tryPlan(idx + 1); }
+      if (!res.writableEnded) res.end();
+    });
+    ff.on("close", function () {
+      clearTimeout(startTimer);
+      if (activeDlnaFf === ff) activeDlnaFf = null;
+      if (!sentBytes && !retried && !closed && idx + 1 < plans.length) { retried = true; return tryPlan(idx + 1); }
+      if (!sentBytes && !res.headersSent && !closed) res.writeHead(502, { "Content-Type": "text/plain" });
+      if (!res.writableEnded) res.end();
+    });
+  }
+  tryPlan(0);
+}
+
+// ============================================================================
 // 6. SUBTÍTULOS (SRT <-> WebVTT con desplazamiento exacto)
 // ============================================================================
 function parseSrtTime(ts) {
@@ -1212,6 +1744,12 @@ function shutdownAll() {
 module.exports = {
   HAS_VAAPI: HAS_VAAPI,
   HAS_FFPROBE: HAS_FFPROBE,
+  DEVICE_PROFILES: DEVICE_PROFILES,
+  resolveDeviceProfile: resolveDeviceProfile,
+  explainTranscodeReason: explainTranscodeReason,
+  buildPlans: buildPlans,
+  logPlaybackEvent: logPlaybackEvent,
+  getPlaybackLogs: getPlaybackLogs,
   langLabel: langLabel,
   langFamily: langFamily,
   parseAudioTracksString: parseAudioTracksString,
@@ -1221,11 +1759,13 @@ module.exports = {
   canDirectCopy: canDirectCopy,
   canDirectCopyAudio: canDirectCopyAudio,
   startHlsSession: startHlsSession,
+  startLiveHlsSession: startLiveHlsSession,
   stopHlsSession: stopHlsSession,
   stopOwnerHls: stopOwnerHls,
   getTranscodedDuration: getTranscodedDuration,
   serveHlsFile: serveHlsFile,
   streamDlnaTs: streamDlnaTs,
+  streamDlnaLiveTs: streamDlnaLiveTs,
   killActiveDlnaFf: killActiveDlnaFf,
   streamWebMp4: streamWebMp4,
   killWebMp4: killWebMp4,

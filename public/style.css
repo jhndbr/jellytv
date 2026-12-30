@@ -1,13 +1,14 @@
 :root {
   /* =========================================================================
-     MATERIAL DESIGN 3 EXPRESSIVE — CINEMA NOCTURNE TONAL PALETTE
+     MATERIAL DESIGN 3 — OLED NEGRO PURO (MODO OSCURO DEL SISTEMA)
      ========================================================================= */
-  --md-bg: #08090f;
-  --md-surface: #0e1018;
-  --md-surface-1: #141724;
-  --md-surface-2: #1b1f30;
-  --md-surface-3: #23283d;
-  --md-surface-4: #2c324c;
+  color-scheme: light dark;
+  --md-bg: #000000;
+  --md-surface: #05060a;
+  --md-surface-1: #0c0e16;
+  --md-surface-2: #131622;
+  --md-surface-3: #1b1f30;
+  --md-surface-4: #24293e;
 
   --md-primary: #b8a5ff;
   --md-primary-hover: #cec0ff;
@@ -37,7 +38,7 @@
   --md-on-surface-variant: #a6abc6;
   --md-on-surface-muted: #7c83a3;
   --md-outline: rgba(166, 171, 198, 0.30);
-  --md-outline-variant: rgba(166, 171, 198, 0.13);
+  --md-outline-variant: rgba(166, 171, 198, 0.15);
 
   --md-inverse-surface: #e9eaf6;
   --md-inverse-on-surface: #161822;
@@ -67,22 +68,93 @@
   --bottom-nav-h: 68px;
 }
 
-/* OLED Pure Dark Surface Mode */
-[data-theme="oled"] {
-  --md-bg: #000000;
-  --md-surface: #05060a;
-  --md-surface-1: #0c0e16;
-  --md-surface-2: #131622;
-  --md-surface-3: #1b1f30;
-  --md-surface-4: #24293e;
-  --md-outline-variant: rgba(166, 171, 198, 0.15);
+/* MODO CLARO AUTOMÁTICO DEL SISTEMA */
+@media (prefers-color-scheme: light) {
+  :root {
+    --md-bg: #f5f6fa;
+    --md-surface: #ffffff;
+    --md-surface-1: #ffffff;
+    --md-surface-2: #eef0f7;
+    --md-surface-3: #e3e7f2;
+    --md-surface-4: #d6dceb;
+
+    --md-primary: #5b43d6;
+    --md-primary-hover: #4932bd;
+    --md-on-primary: #ffffff;
+    --md-primary-container: #e8e2ff;
+    --md-on-primary-container: #22106a;
+
+    --md-secondary: #534c75;
+    --md-secondary-container: #e5e3f5;
+    --md-secondary-hover: #d8d5ee;
+    --md-on-secondary-container: #1f1b38;
+
+    --md-tertiary: #007f73;
+    --md-tertiary-container: #c7f5ee;
+    --md-on-tertiary-container: #003731;
+
+    --md-error: #ba1a1a;
+    --md-error-container: #ffdad6;
+    --md-error-hover: #f9c6c0;
+
+    --md-success: #0f766e;
+    --md-success-container: rgba(15, 118, 110, 0.12);
+    --md-gold: #b45309;
+    --md-roku: #7e22ce;
+
+    --md-on-surface: #11131c;
+    --md-on-surface-variant: #4a5068;
+    --md-on-surface-muted: #6c728c;
+    --md-outline: rgba(17, 19, 28, 0.22);
+    --md-outline-variant: rgba(17, 19, 28, 0.12);
+
+    --md-inverse-surface: #1b1f30;
+    --md-inverse-on-surface: #f5f6fa;
+
+    --md-state-hover: rgba(17, 19, 28, 0.06);
+    --md-state-pressed: rgba(17, 19, 28, 0.11);
+
+    --md-elev-1: 0 1px 3px rgba(17, 19, 28, 0.08), 0 3px 8px rgba(17, 19, 28, 0.05);
+    --md-elev-2: 0 6px 18px rgba(17, 19, 28, 0.10), 0 2px 6px rgba(17, 19, 28, 0.06);
+    --md-elev-3: 0 16px 40px rgba(17, 19, 28, 0.16), 0 4px 14px rgba(17, 19, 28, 0.08);
+  }
+  .live-card {
+    background: var(--md-surface-1);
+    border-color: var(--md-outline-variant);
+  }
+  .live-card:hover {
+    background: var(--md-surface-2);
+    border-color: var(--md-outline);
+  }
+  .live-search-input {
+    background: var(--md-surface-1);
+    border-color: var(--md-outline);
+  }
+  /* El reproductor siempre permanece oscuro para experiencia cine */
+  .player-overlay {
+    --md-bg: #000000;
+    --md-surface: #05060a;
+    --md-surface-1: #0c0e16;
+    --md-surface-2: #131622;
+    --md-surface-3: #1b1f30;
+    --md-on-surface: #f3f4fc;
+    --md-on-surface-variant: #a6abc6;
+    --md-outline: rgba(166, 171, 198, 0.30);
+    --md-outline-variant: rgba(166, 171, 198, 0.15);
+    --md-primary: #b8a5ff;
+    --md-on-primary: #1c0954;
+    --md-primary-container: #3c277d;
+    --md-on-primary-container: #ede7ff;
+    --md-state-hover: rgba(243, 244, 252, 0.08);
+    color: #f3f4fc;
+  }
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 html {
   scroll-behavior: smooth;
-  color-scheme: dark;
+  color-scheme: light dark;
 }
 
 html, body {
@@ -220,19 +292,23 @@ button:focus-visible, input:focus-visible, select:focus-visible, .md-card:focus-
 .md-brand-mark {
   width: 38px;
   height: 38px;
-  border-radius: 13px;
-  corner-shape: squircle;
-  background: linear-gradient(135deg, var(--md-primary) 0%, var(--md-tertiary) 100%);
-  color: var(--md-on-primary);
+  border-radius: 12px;
+  overflow: hidden;
+  background: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 4px 14px color-mix(in oklab, var(--md-primary) 28%, transparent);
+  box-shadow: 0 4px 14px color-mix(in oklab, var(--md-primary) 26%, transparent);
   flex-shrink: 0;
   transition: transform 0.2s var(--md-motion-spring);
 }
+.md-brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
 .md-brand:hover .md-brand-mark { transform: scale(1.06); }
-.md-brand-mark .ms { font-size: 22px; }
 
 .md-brand-name {
   font-size: 1.22rem;
@@ -1712,6 +1788,98 @@ input:focus-visible {
 }
 .md-vol-slider { width: 88px; flex: 0 0 88px; }
 
+/* Barra de volumen oculta por defecto y desplegable al pasar el mouse o enfocar */
+.vol-control-wrap,
+.dock-vol-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  border-radius: 999px;
+  transition: gap 0.22s var(--md-motion), background 0.2s;
+}
+.vol-control-wrap .md-vol-slider,
+.dock-vol-wrap .md-vol-slider {
+  width: 0;
+  flex: 0 0 0;
+  opacity: 0;
+  pointer-events: none;
+  margin: 0;
+  overflow: hidden;
+  transition: width 0.22s var(--md-motion), flex-basis 0.22s var(--md-motion), opacity 0.18s ease, margin 0.2s ease;
+}
+.vol-control-wrap:hover,
+.vol-control-wrap:focus-within,
+.dock-vol-wrap:hover,
+.dock-vol-wrap:focus-within {
+  gap: 8px;
+  padding-right: 10px;
+  background: var(--md-state-hover);
+}
+.vol-control-wrap:hover .md-vol-slider,
+.vol-control-wrap:focus-within .md-vol-slider,
+.dock-vol-wrap:hover .md-vol-slider,
+.dock-vol-wrap:focus-within .md-vol-slider {
+  width: 88px;
+  flex: 0 0 88px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Controles centrales en pantalla para dispositivos táctiles (Play/Pause + ±10s) */
+.player-stage-controls {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  gap: 34px;
+  z-index: 3;
+  pointer-events: none;
+  transition: opacity 0.25s var(--md-motion);
+}
+.stage-ctrl-btn {
+  pointer-events: auto;
+  width: 58px;
+  height: 58px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(10px);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+.stage-ctrl-btn .ms { font-size: 30px; }
+.stage-ctrl-btn:active { transform: scale(0.92); background: rgba(255, 255, 255, 0.2); }
+.stage-ctrl-primary {
+  width: 72px;
+  height: 72px;
+  background: rgba(0, 0, 0, 0.72);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+.stage-ctrl-primary .ms { font-size: 38px; }
+.player-overlay.controls-idle .player-stage-controls {
+  opacity: 0;
+  pointer-events: none;
+}
+.player-overlay.controls-idle .stage-ctrl-btn {
+  pointer-events: none;
+}
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .player-stage-controls {
+    display: flex;
+  }
+  /* En táctil los botones de ±10s están en pantalla; limpiar la barra inferior */
+  #btn-back-10,
+  #btn-fwd-10,
+  .vol-control-wrap {
+    display: none;
+  }
+}
+
 /* =========================================================================
    CINEMA PLAYER OVERLAY (WITH AUTO-HIDE IDLE CONTROLS)
    ========================================================================= */
@@ -2513,4 +2681,113 @@ input:focus-visible {
   .progress-fill, .resume-progress > i, .md-slider::-webkit-slider-thumb { background: Highlight !important; }
   .ms, .card-hover-actions, .player-gesture-toast { forced-color-adjust: auto; }
   .card-hover-actions { background: Canvas !important; }
+}
+
+/* ==================== TV EN VIVO ==================== */
+.live-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.live-search-input {
+  flex: 1 1 240px;
+  max-width: 380px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.live-search-input:focus {
+  border-color: rgba(0, 145, 255, 0.7);
+}
+.live-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 14px;
+}
+.live-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+}
+.live-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
+}
+.live-card-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+}
+.live-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  object-fit: contain;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 4px;
+  flex-shrink: 0;
+}
+.live-logo-fallback {
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.live-card-info {
+  min-width: 0;
+  flex: 1;
+}
+.live-card-name {
+  font-weight: 600;
+  font-size: 0.95rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 0.78rem;
+  opacity: 0.75;
+}
+.live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 66, 69, 0.2);
+  color: #ff6b6d;
+  font-weight: 700;
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+}
+.live-card-actions {
+  display: flex;
+  gap: 8px;
+}
+.live-card-actions button {
+  flex: 1;
+  justify-content: center;
 }
