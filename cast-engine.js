@@ -41,7 +41,7 @@ function classifyDeviceProfile(type, model, name) {
     if (/chromecast\s*(1|2|3|gen|hd\b)?$/i.test(text.trim()) && !/ultra|google\s*tv|android|sabrina|boreal|shield|bravia|tcl|hisense|xiaomi|mi\s*box|onn/i.test(text)) {
       return { profileId: "chromecast_legacy", profileLabel: "Chromecast HD (H.264)" };
     }
-    return { profileId: "googletv", profileLabel: "Google TV / Android TV (HEVC · 5.1)" };
+    return { profileId: "googletv", profileLabel: "Google TV / Android TV (H.264 · AAC 5.1)" };
   }
   if (t === "dlna") {
     if (/samsung|tizen|qled|crystal|oled|the\s*frame|au\d|bu\d|cu\d|du\d|tu\d|ru\d|nu\d/i.test(text)) {
@@ -318,7 +318,9 @@ function runMdnsChromecastDiscovery(timeoutMs, cb) {
   }
 }
 
-function discoverDevices(lanIp, cb) {
+function discoverDevices(lanIp, optsOrCb, maybeCb) {
+  var opts = typeof optsOrCb === "function" ? {} : (optsOrCb || {});
+  var cb = typeof optsOrCb === "function" ? optsOrCb : (maybeCb || function () {});
   if (discoveryInFlight) {
     discoveryInFlight.push(cb);
     return;
@@ -326,7 +328,8 @@ function discoverDevices(lanIp, cb) {
   discoveryInFlight = [cb];
 
   var subnets = getLocalSubnets(lanIp);
-  var pending = 2; // SSDP + mDNS
+  var skipTcpScan = !!opts.skipTcpScan;
+  var pending = 2 + (skipTcpScan ? 0 : 1); // SSDP + mDNS (+ optional batched TCP /24)
   var rawMap = {};
 
   function addRaw(item) {
@@ -444,34 +447,47 @@ function discoverDevices(lanIp, cb) {
     checkDone();
   });
 
-  // Escaneo rápido paralelo TCP /24 en cada subred LAN activa
-  subnets.forEach(function (prefix) {
-    for (var i = 1; i <= 254; i++) {
-      (function (ip) {
-        pending += 4;
-        probePort(ip, 8009, 380, function (ok) {
+  // Escaneo TCP /24 en lotes pequeños (evita saturar Wi-Fi/router y cortar streams en TV)
+  if (!skipTcpScan) {
+    var ips = [];
+    subnets.forEach(function (prefix) {
+      for (var i = 1; i <= 254; i++) ips.push(prefix + i);
+    });
+    var cursor = 0;
+    var BATCH_SIZE = 24;
+    function runNextBatch() {
+      if (cursor >= ips.length) {
+        pending--;
+        checkDone();
+        return;
+      }
+      var slice = ips.slice(cursor, cursor + BATCH_SIZE);
+      cursor += slice.length;
+      var left = slice.length * 4;
+      function oneDone() {
+        if (--left === 0) runNextBatch();
+      }
+      slice.forEach(function (ip) {
+        probePort(ip, 8009, 320, function (ok) {
           if (ok) addRaw({ host: ip, port: 8009, type: "chromecast" });
-          pending--;
-          checkDone();
+          oneDone();
         });
-        probePort(ip, 9197, 380, function (ok) {
+        probePort(ip, 9197, 320, function (ok) {
           if (ok) addRaw({ host: ip, port: 9197, type: "dlna", dmrPath: "/dmr" });
-          pending--;
-          checkDone();
+          oneDone();
         });
-        probePort(ip, 7676, 380, function (ok) {
+        probePort(ip, 7676, 320, function (ok) {
           if (ok) addRaw({ host: ip, port: 7676, type: "dlna" });
-          pending--;
-          checkDone();
+          oneDone();
         });
-        probePort(ip, 8060, 380, function (ok) {
+        probePort(ip, 8060, 320, function (ok) {
           if (ok) addRaw({ host: ip, port: 8060, type: "roku" });
-          pending--;
-          checkDone();
+          oneDone();
         });
-      })(prefix + i);
+      });
     }
-  });
+    runNextBatch();
+  }
 }
 
 function getCachedDevices() {
@@ -679,7 +695,9 @@ function createChromecastClient(host, port, onUpdate, onClose) {
         mediaSessionId = null;
       }
       if (data.status && data.status.volume && onUpdate) {
-        onUpdate({ volume: Number(data.status.volume.level) });
+        var vObj = data.status.volume;
+        var vLvl = vObj.muted ? 0 : Number(vObj.level);
+        if (!isNaN(vLvl)) onUpdate({ volume: vLvl, muted: !!vObj.muted });
       }
     }
     if (msg.namespace === "urn:x-cast:com.google.cast.media" && data.type === "MEDIA_STATUS") {
@@ -730,6 +748,8 @@ function createChromecastClient(host, port, onUpdate, onClose) {
     sock.setTimeout(7000);
     sock.on("secureConnect", function () {
       sock.setTimeout(0);
+      try { sock.setNoDelay(true); } catch (e) {}
+      try { sock.setKeepAlive(true, 10000); } catch (e) {}
       lastRxAt = Date.now();
       sendCast("receiver-0", "urn:x-cast:com.google.cast.tp.connection", { type: "CONNECT" });
       hbTimer = setInterval(function () {
@@ -777,7 +797,7 @@ function createChromecastClient(host, port, onUpdate, onClose) {
     setTimeout(function () {
       if (destroyed || !sock || sock.destroyed) return cb(new Error("Conexión cerrada con Google TV"));
       cb(null, tId);
-    }, 180);
+    }, 60);
   }
 
   function launchReceiver(allowRetry, cb) {
@@ -856,6 +876,7 @@ function createChromecastClient(host, port, onUpdate, onClose) {
     supportsNativeSeek: true,
     isAlive: function () { return !destroyed && !!sock && !sock.destroyed && sock.writable; },
     connect: connect,
+    ensureReady: function (cb) { ensureMediaReceiver(false, cb); },
     play: function (opts, cb) {
       if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
       mediaSessionId = null;
@@ -899,8 +920,13 @@ function createChromecastClient(host, port, onUpdate, onClose) {
             },
           };
           if (/mpegurl/i.test(contentType)) {
-            media.hlsSegmentFormat = "TS";
-            media.hlsVideoSegmentFormat = "MPEG2_TS";
+            if (opts.isFmp4) {
+              media.hlsSegmentFormat = "FMP4";
+              media.hlsVideoSegmentFormat = "FMP4";
+            } else {
+              media.hlsSegmentFormat = "TS";
+              media.hlsVideoSegmentFormat = "MPEG2_TS";
+            }
           }
           var rId = reqId++;
           activeLoadReqId = rId;
@@ -917,10 +943,11 @@ function createChromecastClient(host, port, onUpdate, onClose) {
             if (activeLoadReqId === rId) activeLoadReqId = 0;
             var isReject = loadData && (loadData.type === "LOAD_FAILED" || loadData.type === "INVALID_REQUEST");
             if (loadErr || isReject) {
-              if (allowRetry && !destroyed && sock && !sock.destroyed) {
+              var skipRelaunch = !!(opts.skipRelaunchOnLoadFailed && loadData && loadData.type === "LOAD_FAILED");
+              if (allowRetry && !skipRelaunch && !destroyed && sock && !sock.destroyed) {
                 var reason = loadErr ? loadErr.message : (loadData.type + (loadData.detailedErrorCode ? " " + loadData.detailedErrorCode : ""));
                 console.log("[cast] reintentando LOAD en Google TV tras fallo inicial:", reason);
-                return setTimeout(function () { attemptPlay(true, false); }, 500);
+                return setTimeout(function () { attemptPlay(true, false); }, 350);
               }
               if (loadErr) return cb(loadErr);
               var rejErr = new Error("Google TV rechazó el stream (" + loadData.type + (loadData.detailedErrorCode ? " · " + loadData.detailedErrorCode : "") + ")");
@@ -933,7 +960,7 @@ function createChromecastClient(host, port, onUpdate, onClose) {
               if (transportId && activeLoadReqId === 0 && !destroyed) {
                 sendCast(transportId, "urn:x-cast:com.google.cast.media", { type: "GET_STATUS", requestId: reqId++ });
               }
-            }, 2500);
+            }, 2000);
             cb(null);
           });
           var loadPayload = {
@@ -1016,9 +1043,10 @@ function createChromecastClient(host, port, onUpdate, onClose) {
       cb(null);
     },
     setVolume: function (vol, cb) {
+      var lvl = Math.max(0, Math.min(1, Number(vol)));
       sendCast("receiver-0", "urn:x-cast:com.google.cast.receiver", {
         type: "SET_VOLUME",
-        volume: { level: Math.max(0, Math.min(1, Number(vol))) },
+        volume: { level: lvl, muted: lvl === 0 },
         requestId: reqId++,
       });
       cb(null);

@@ -14,6 +14,7 @@ var fs = require("fs");
 var path = require("path");
 var crypto = require("crypto");
 var spawn = require("child_process").spawn;
+var readAhead = require("./read-ahead");
 
 var FFMPEG_BIN = fs.existsSync(path.join(__dirname, "ffmpeg"))
   ? path.join(__dirname, "ffmpeg")
@@ -21,28 +22,30 @@ var FFMPEG_BIN = fs.existsSync(path.join(__dirname, "ffmpeg"))
 var FFPROBE_BIN = fs.existsSync("/usr/bin/ffprobe") ? "/usr/bin/ffprobe" : "ffprobe";
 var HAS_VAAPI = fs.existsSync("/dev/dri/renderD128");
 var HAS_FFPROBE = fs.existsSync("/usr/bin/ffprobe") || fs.existsSync("/usr/local/bin/ffprobe");
+var GOOGLETV_HEVC_FMP4 = process.env.GOOGLETV_HEVC_FMP4 === "1";
 
-var HLS_ROOT = "/tmp/jellytv-hls";
+// Almacenar segmentos HLS en disco (.cache/hls) en vez de tmpfs (RAM)
+var HLS_ROOT = path.join(__dirname, ".cache", "hls");
 var DLNA_FEATURES = "DLNA.ORG_PN=AVC_TS_HD_EU_ISO;DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01700000000000000000000000000000";
 var DLNA_LIVE_FEATURES = "DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=01500000000000000000000000000000";
 
-// Parámetros del scheduler JIT HLS (segmentos de 4s, arranque rápido, ventana acotada)
-var HLS_SEGMENT_SECONDS = 4;
-var HLS_INITIAL_CHUNK_SEC = 16;   // 4 segmentos iniciales (~16s)
-var HLS_CHUNK_SEC = 32;           // 8 segmentos por ventana bajo demanda
-var HLS_TARGET_AHEAD_SEC = 44;    // Mantener ~44s adelantados respecto a la reproducción
-var HLS_REFILL_THRESHOLD_SEC = 20; // Reponer cuando el colchón baje de 20s
+// Parámetros del motor HLS continuo con backpressure (segmentos de 3s, arranque rápido, cero discontinuidades)
+var HLS_SEGMENT_SECONDS = 3;
+var HLS_PAUSE_AHEAD_SEC = 300;     // Pausar FFmpeg (SIGSTOP) recién con 5 min de colchón en web
+var HLS_RESUME_AHEAD_SEC = 180;    // Reanudar FFmpeg (SIGCONT) al bajar de 3 min
 
 // Perfiles de capacidad por dispositivo (evita transcodificar innecesariamente y protege TVs antiguas)
 var DEVICE_PROFILES = {
   googletv: {
     id: "googletv",
     label: "Google TV / Android TV",
-    videoCodecs: { h264: true, hevc: true },
-    audioCodecs: { aac: true, ac3: true, eac3: true, mp3: true },
+    // Native fMP4 (.m4s + init.mp4) evita transmuxing JS mux.js en CC1AD845 y elimina pausas de GC/MSE.
+    videoCodecs: GOOGLETV_HEVC_FMP4 ? { h264: true, hevc: true } : { h264: true },
+    audioCodecs: { aac: true, mp3: true },
     maxAudioChannels: 6,
-    supports10Bit: true,
-    supportsHdr: true,
+    supports10Bit: GOOGLETV_HEVC_FMP4,
+    supportsHdr: GOOGLETV_HEVC_FMP4,
+    preferFmp4: true,
     maxHeight: 2160,
     h264Level: "4.2",
     vaapiLevel: "42",
@@ -262,25 +265,19 @@ function pickMatchingSubtitle(subs, preferredLang) {
 }
 
 // ============================================================================
-// 1. FFPROBE RÁPIDO (códec real, 10-bit, HDR, resolución y pistas de audio)
+// 1. FFPROBE CONFIABLE (con reintento profundo + caché por contentId/URL)
 // ============================================================================
-function probeStream(inputUrl, cb) {
-  if (!HAS_FFPROBE || !inputUrl) return cb(null, null);
-  var cached = probeCache[inputUrl];
-  if (cached && Date.now() - cached.at < PROBE_TTL) {
-    return process.nextTick(function () { cb(null, cached.info); });
-  }
-
+function runSingleProbe(inputUrl, deep, cb) {
   var args = [
     "-v", "quiet",
     "-print_format", "json",
     "-show_format",
     "-show_streams",
-    "-probesize", "512K",
-    "-analyzeduration", "500000",
+    "-probesize", deep ? "2M" : "512K",
+    "-analyzeduration", deep ? "2500000" : "500000",
   ];
   if (/^https?:\/\//i.test(inputUrl)) {
-    args.push("-rw_timeout", "4500000");
+    args.push("-rw_timeout", deep ? "6000000" : "4500000");
     if (/^https:/i.test(inputUrl)) args.push("-tls_verify", "0");
   }
   args.push(inputUrl);
@@ -291,8 +288,7 @@ function probeStream(inputUrl, cb) {
   function fin(info) {
     if (settled) return;
     settled = true;
-    if (info) probeCache[inputUrl] = { at: Date.now(), info: info };
-    cb(null, info || null);
+    cb(info || null);
   }
 
   try {
@@ -304,7 +300,7 @@ function probeStream(inputUrl, cb) {
   var timer = setTimeout(function () {
     try { proc.kill("SIGKILL"); } catch (e) {}
     fin(null);
-  }, 3500);
+  }, deep ? 6500 : 4800);
 
   proc.stdout.on("data", function (c) {
     if (out.length < 262144) out += c.toString("utf8");
@@ -345,7 +341,7 @@ function probeStream(inputUrl, cb) {
       var colorTransfer = String((v && v.color_transfer) || "").toLowerCase();
       var colorPrimaries = String((v && v.color_primaries) || "").toLowerCase();
       var isHdr = colorTransfer === "smpte2084" || colorTransfer === "arib-std-b67" || colorPrimaries === "bt2020";
-      var info = {
+      fin({
         videoCodec: String((v && v.codec_name) || "").toLowerCase(),
         videoProfile: String((v && v.profile) || ""),
         pixFmt: pixFmt,
@@ -357,11 +353,39 @@ function probeStream(inputUrl, cb) {
         height: (v && Number(v.height)) || 0,
         duration: duration,
         audioTracks: audios,
-      };
-      fin(info);
+      });
     } catch (e) {
       fin(null);
     }
+  });
+}
+
+function probeStream(inputUrl, cb, opts) {
+  if (!HAS_FFPROBE || !inputUrl) return cb(null, null);
+  var cacheKey = (opts && opts.cacheKey) || "";
+  var now = Date.now();
+  var cached = (cacheKey && probeCache[cacheKey]) || probeCache[inputUrl];
+  if (cached && now - cached.at < PROBE_TTL) {
+    return process.nextTick(function () { cb(null, cached.info); });
+  }
+
+  function storeAndReturn(info) {
+    if (info) {
+      var rec = { at: Date.now(), info: info };
+      probeCache[inputUrl] = rec;
+      if (cacheKey) probeCache[cacheKey] = rec;
+    }
+    cb(null, info || null);
+  }
+
+  runSingleProbe(inputUrl, false, function (info) {
+    var incomplete = !info || !info.height || !info.videoCodec || !(info.audioTracks && info.audioTracks.length);
+    if (!incomplete || (opts && opts.noRetry)) {
+      return storeAndReturn(info);
+    }
+    runSingleProbe(inputUrl, true, function (deepInfo) {
+      storeAndReturn(deepInfo || info);
+    });
   });
 }
 
@@ -422,9 +446,14 @@ function buildPlans(entry, opts) {
   var profile = resolveDeviceProfile(opts && opts.deviceProfile);
   var requestedMaxH = Number(opts && opts.maxHeight) || 0;
   var effectiveMaxH = requestedMaxH;
+  // Nunca hacer upscaling si el video ya es menor o igual a la resolución solicitada
+  if (effectiveMaxH > 0 && entry && entry.height > 0 && entry.height <= effectiveMaxH) {
+    effectiveMaxH = 0;
+  }
   if (profile.maxHeight > 0 && (!effectiveMaxH || profile.maxHeight < effectiveMaxH)) {
-    // Solo capar altura si el contenido excede el límite del perfil o no conocemos la altura en dispositivos legacy
-    if (!entry || !entry.height || entry.height > profile.maxHeight) {
+    // Solo capar si el video excede el límite del perfil (o en dispositivos legacy <=1080p sin altura conocida).
+    // Nunca escalar a 2160p si ffprobe no devolvió altura (evita upscaling 720p -> 4K!).
+    if ((entry && entry.height > profile.maxHeight) || ((!entry || !entry.height) && profile.maxHeight <= 1080)) {
       effectiveMaxH = profile.maxHeight;
     }
   }
@@ -462,7 +491,7 @@ function pushCommonInputArgs(args, inputUrl, opts) {
   );
   if (/^https?:\/\//i.test(inputUrl)) {
     args.push("-rw_timeout", "15000000");
-    args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4");
+    args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "4");
     if (/^https:/i.test(inputUrl)) args.push("-tls_verify", "0");
   }
   if (opts.useVaapi) {
@@ -488,11 +517,11 @@ function resolveVideoBitrate(effectiveHeight) {
   return { bitrate: "4500k", maxrate: "6500k", bufsize: "13000k" };
 }
 
-function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
+function pushVideoEncodeArgs(args, plan, forTsOrHls, entry, forFmp4) {
   var prof = resolveDeviceProfile(plan && plan.profile);
   if (!plan.transcode) {
     args.push("-c:v", "copy");
-    if (forTsOrHls) {
+    if (forTsOrHls && !forFmp4) {
       var vCodec = String((entry && entry.videoCodec) || (entry && entry.isHevc ? "hevc" : "h264")).toLowerCase();
       if (vCodec === "hevc" || vCodec === "h265") {
         args.push("-bsf:v", "hevc_mp4toannexb");
@@ -510,13 +539,18 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   if (plan.useVaapi) {
     var vfParts = [];
     if (plan.hwDecode) {
+      // format=...|vaapi,hwupload mantiene zero-copy si hwdecode entrega frames VA-API
+      // y sube limpiamente a GPU si FFmpeg hace fallback a decodificación por software.
       if (plan.tonemap) {
+        vfParts.push("format=p010|nv12|vaapi", "hwupload");
         if (maxH > 0) vfParts.push("scale_vaapi=w=-2:h=" + maxH);
         vfParts.push("tonemap_vaapi=format=nv12");
       } else if (maxH > 0) {
-        vfParts.push("scale_vaapi=w=-2:h=" + maxH + ":format=nv12");
+        vfParts.push("format=nv12|vaapi", "hwupload", "scale_vaapi=w=-2:h=" + maxH + ":format=nv12");
       } else if (entry && (entry.is10Bit || entry.isHdr)) {
-        vfParts.push("scale_vaapi=format=nv12");
+        vfParts.push("format=p010|nv12|vaapi", "hwupload", "scale_vaapi=format=nv12");
+      } else {
+        vfParts.push("format=nv12|vaapi", "hwupload");
       }
     } else {
       var uploadFmt = entry && entry.is10Bit ? "p010" : "nv12";
@@ -537,7 +571,7 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
       "-maxrate", br.maxrate,
       "-bufsize", br.bufsize,
       "-bf", "0",
-      "-g", "240",
+      "-g", "72",
       "-idr_interval", "0"
     );
     if (forTsOrHls) args.push("-force_key_frames", keyframeExpr);
@@ -556,7 +590,7 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
       "-bufsize", br.bufsize,
       "-profile:v", prof.h264Profile || "high",
       "-level", prof.h264Level || "4.1",
-      "-g", "240",
+      "-g", "72",
       "-keyint_min", "48",
       "-sc_threshold", "0"
     );
@@ -564,14 +598,21 @@ function pushVideoEncodeArgs(args, plan, forTsOrHls, entry) {
   }
 }
 
-function pushAudioEncodeArgs(args, entry, audioIdx, videoCopied, profile) {
+function pushAudioEncodeArgs(args, entry, audioIdx, videoCopied, profile, forFmp4) {
   if (canDirectCopyAudio(entry, audioIdx, profile)) {
-    args.push("-c:a", "copy", "-max_muxing_queue_size", "2048");
+    args.push("-c:a", "copy");
+    if (forFmp4) {
+      var tracks = entry && Array.isArray(entry.audioTracks) ? entry.audioTracks : [];
+      var tr = tracks[Math.max(0, Number(audioIdx) || 0)];
+      if (!tr || !tr.codec || tr.codec === "aac") {
+        args.push("-bsf:a", "aac_adtstoasc");
+      }
+    }
+    args.push("-max_muxing_queue_size", "2048");
     return false;
   }
-  var aresample = videoCopied
-    ? "aresample=async=1:min_hard_comp=0.100000"
-    : "aresample=async=1:min_hard_comp=0.100000:first_pts=0";
+  // Evitar first_pts=0 que puede desfasar el audio respecto al primer keyframe de video tras -ss
+  var aresample = "aresample=async=1000:min_hard_comp=0.100000";
   args.push(
     "-af", aresample,
     "-c:a", "aac",
@@ -636,11 +677,14 @@ function writeMasterSessionPlaylist(sess) {
   }
   var lines = [
     "#EXTM3U",
-    "#EXT-X-VERSION:3",
+    "#EXT-X-VERSION:" + (sess.isFmp4 ? "7" : "3"),
     "#EXT-X-TARGETDURATION:" + Math.max(1, Math.ceil(maxDur)),
     "#EXT-X-MEDIA-SEQUENCE:0",
     "#EXT-X-PLAYLIST-TYPE:EVENT",
   ];
+  if (sess.isFmp4) {
+    lines.push('#EXT-X-MAP:URI="init.mp4"');
+  }
   for (var j = 0; j < sess.segments.length; j++) {
     var seg = sess.segments[j];
     if (seg.discontinuity) lines.push("#EXT-X-DISCONTINUITY");
@@ -658,10 +702,40 @@ function abortChunk(chunk) {
   chunk.aborted = true;
   if (chunk.pollTimer) { clearInterval(chunk.pollTimer); chunk.pollTimer = null; }
   if (chunk.ff) {
+    if (chunk.paused) {
+      try { chunk.ff.kill("SIGCONT"); } catch (e) {}
+      chunk.paused = false;
+    }
     try { chunk.ff.kill("SIGKILL"); } catch (e) {}
     chunk.ff = null;
   }
   rmDirSafe(chunk.chunkDir);
+}
+
+function updateChunkThrottle(sess) {
+  if (!sess || sess.closed || sess.isLive || !sess.chunkInFlight) return;
+  var chunk = sess.chunkInFlight;
+  if (!chunk.ff || chunk.aborted || !chunk.transcode) return;
+  // En Cast a TV NO pausar FFmpeg: termina en pocos minutos en disco SSD y escribe #EXT-X-ENDLIST,
+  // evitando que Google TV siga recargando el manifiesto EVENT cada 3s.
+  if (sess.ownerKey === "cast") return;
+  var pauseAt = HLS_PAUSE_AHEAD_SEC;
+  var resumeAt = HLS_RESUME_AHEAD_SEC;
+  var playbackSec = Math.max(0, sess.lastRequestedSegIdx * HLS_SEGMENT_SECONDS);
+  var aheadSec = sess.generatedDuration - playbackSec;
+  if (!chunk.paused && aheadSec >= pauseAt) {
+    try {
+      chunk.ff.kill("SIGSTOP");
+      chunk.paused = true;
+      chunk.pausedAt = Date.now();
+    } catch (e) {}
+  } else if (chunk.paused && aheadSec <= resumeAt) {
+    try {
+      chunk.ff.kill("SIGCONT");
+      chunk.paused = false;
+      chunk.pausedAt = 0;
+    } catch (e) {}
+  }
 }
 
 function stopHlsSession(hlsId) {
@@ -699,18 +773,29 @@ function getTranscodedDuration(hlsId) {
 function ingestChunkSegments(sess, chunk) {
   var m3u8Path = path.join(chunk.chunkDir, "chunk.m3u8");
   if (!fs.existsSync(m3u8Path)) return { added: 0, ended: false };
+  if (sess.isFmp4 && !sess.initCopied) {
+    var srcInit = path.join(chunk.chunkDir, "init.mp4");
+    var dstInit = path.join(sess.hlsDir, "init.mp4");
+    if (fs.existsSync(srcInit)) {
+      try {
+        fs.copyFileSync(srcInit, dstInit);
+        sess.initCopied = true;
+      } catch (e) {}
+    }
+  }
   var parsed;
   try {
     parsed = parseMiniPlaylist(fs.readFileSync(m3u8Path, "utf8"));
   } catch (e) {
     return { added: 0, ended: false };
   }
+  var segExt = sess.isFmp4 ? ".m4s" : ".ts";
   var added = 0;
   while (chunk.publishedCount < parsed.segments.length) {
     var segInfo = parsed.segments[chunk.publishedCount];
     var srcSeg = path.join(chunk.chunkDir, segInfo.filename);
     if (!fs.existsSync(srcSeg)) break;
-    var globalName = "seg_" + String(sess.nextSegIndex).padStart(5, "0") + ".ts";
+    var globalName = "seg_" + String(sess.nextSegIndex).padStart(5, "0") + segExt;
     var dstSeg = path.join(sess.hlsDir, globalName);
     try {
       fs.renameSync(srcSeg, dstSeg);
@@ -747,8 +832,13 @@ function scheduleNextChunk(sess, onReady) {
 
   var plan = sess.plans[sess.planIdx];
   var isInitial = sess.nextSegIndex === 0;
-  var useContinuous = !plan.transcode || !!sess.opts.continuous;
-  var chunkDur = useContinuous ? 0 : (isInitial ? HLS_INITIAL_CHUNK_SEC : HLS_CHUNK_SEC);
+  var prof = resolveDeviceProfile(plan.profile);
+  var vCodecLower = String((sess.entry && sess.entry.videoCodec) || (sess.entry && sess.entry.isHevc ? "hevc" : "h264")).toLowerCase();
+  var useFmp4 = !!prof.preferFmp4 && !(sess.opts && sess.opts.forceTs);
+  sess.isFmp4 = useFmp4;
+
+  // Un único proceso FFmpeg continuo (sin reinicios ni #EXT-X-DISCONTINUITY)
+  var chunkDur = 0;
   var chunkSeq = sess.chunkSeq++;
   var chunkDir = path.join(sess.hlsDir, "chunk_" + chunkSeq);
   try {
@@ -758,17 +848,23 @@ function scheduleNextChunk(sess, onReady) {
     return;
   }
 
+  var inputSource = sess.bufferedUrl || sess.entry.proxyPath;
   var args = [];
-  pushCommonInputArgs(args, sess.entry.proxyPath, {
+  pushCommonInputArgs(args, inputSource, {
     useVaapi: plan.useVaapi,
     hwDecode: plan.hwDecode,
     start: chunkStart,
     duration: chunkDur,
     audio: sess.opts.audio || 0,
   });
-  pushVideoEncodeArgs(args, plan, true, sess.entry);
-  var reencodedAudio = pushAudioEncodeArgs(args, sess.entry, sess.opts.audio || 0, !plan.transcode, plan.profile);
+  pushVideoEncodeArgs(args, plan, true, sess.entry, useFmp4);
+  if (useFmp4 && !plan.transcode && (vCodecLower === "hevc" || vCodecLower === "h265")) {
+    args.push("-tag:v", "hvc1");
+  }
+  var reencodedAudio = pushAudioEncodeArgs(args, sess.entry, sess.opts.audio || 0, !plan.transcode, plan.profile, useFmp4);
   args.push(
+    "-progress", "pipe:3",
+    "-stats_period", "2",
     "-avoid_negative_ts", "make_zero",
     "-f", "hls",
     "-hls_time", String(HLS_SEGMENT_SECONDS),
@@ -776,25 +872,39 @@ function scheduleNextChunk(sess, onReady) {
     "-hls_playlist_type", "event",
     "-hls_flags", "independent_segments+temp_file",
     "-muxdelay", "0",
-    "-muxpreload", "0",
-    "-hls_segment_filename", path.join(chunkDir, "c_%05d.ts"),
-    path.join(chunkDir, "chunk.m3u8")
+    "-muxpreload", "0"
   );
+  if (useFmp4) {
+    args.push(
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4",
+      "-hls_segment_filename", path.join(chunkDir, "c_%05d.m4s"),
+      path.join(chunkDir, "chunk.m3u8")
+    );
+  } else {
+    args.push(
+      "-hls_segment_filename", path.join(chunkDir, "c_%05d.ts"),
+      path.join(chunkDir, "chunk.m3u8")
+    );
+  }
 
-  sess.modeLabel = formatPlanLabel(plan, !reencodedAudio, sess.entry, sess.opts.audio || 0);
+  sess.modeLabel = formatPlanLabel(plan, !reencodedAudio, sess.entry, sess.opts.audio || 0) + (useFmp4 ? " fMP4" : "");
   if (isInitial) {
-    var prof = resolveDeviceProfile(plan.profile);
     var reason = plan.transcode ? (explainTranscodeReason(sess.entry, sess.opts.maxHeight, prof) || (sess.opts.forceTranscode ? "fallback transcode" : "transcode")) : "direct";
-    console.log("[hls] " + sess.modeLabel + " [" + prof.id + "]" + (useContinuous ? " [continuo]" : " [JIT]") +
+    var probeStatus = sess.entry && sess.entry.probeOk ? "ok" : "fallback";
+    console.log("[hls] " + sess.modeLabel + " [" + prof.id + "]" +
+      (sess.bufferedUrl ? " [read-ahead]" : "") +
       " id=" + sess.hlsId + " owner=" + (sess.ownerKey || "anon") +
       " audio=" + (sess.opts.audio || 0) + (chunkStart > 0 ? " start=" + Math.floor(chunkStart) + "s" : "") +
-      " reason=" + reason);
+      " probe=" + probeStatus + " reason=" + reason);
     logPlaybackEvent({
       kind: "hls",
       owner: sess.ownerKey || "anon",
       profile: prof.id,
       mode: sess.modeLabel,
       reason: reason,
+      probe: probeStatus,
+      buffered: !!sess.bufferedUrl,
       videoCodec: (sess.entry && sess.entry.videoCodec) || "",
       height: (sess.entry && sess.entry.height) || 0,
       isHdr: !!(sess.entry && sess.entry.isHdr),
@@ -802,20 +912,32 @@ function scheduleNextChunk(sess, onReady) {
     });
   }
 
-  var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe"] });
+  var ff = spawn(FFMPEG_BIN, args, { stdio: ["ignore", "ignore", "pipe", "pipe"] });
   var chunk = {
     ff: ff,
     chunkDir: chunkDir,
     publishedCount: 0,
     chunkPublishedDur: 0,
+    transcode: !!plan.transcode,
+    paused: false,
+    pausedAt: 0,
     aborted: false,
     pollTimer: null,
   };
   sess.chunkInFlight = chunk;
+  sess.telemetry = {
+    speed: 0,
+    fps: 0,
+    outTimeSec: 0,
+    reconnects: (sess.telemetry && sess.telemetry.reconnects) || 0,
+    slowSince: 0,
+    slowWarned: false,
+  };
 
   var readyNotified = !onReady;
   var startedAt = Date.now();
-  var deadline = startedAt + 14000;
+  var firstSegAt = 0;
+  var deadline = startedAt + 15000;
   var minInitialSegs = sess.opts && sess.opts.ownerKey === "cast" ? 2 : 1;
 
   function notifyReady(err, ended) {
@@ -824,9 +946,55 @@ function scheduleNextChunk(sess, onReady) {
     if (onReady) onReady(err, ended);
   }
 
+  // Telemetría de velocidad de codificación desde pipe:3 (-progress)
+  if (ff.stdio && ff.stdio[3]) {
+    var progBuf = "";
+    ff.stdio[3].on("data", function (c) {
+      progBuf += c.toString("utf8");
+      var lines = progBuf.split(/\r?\n/);
+      progBuf = lines.pop() || "";
+      for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i].trim();
+        if (!ln) continue;
+        if (ln.indexOf("fps=") === 0) {
+          var fpsVal = parseFloat(ln.slice(4));
+          if (isFinite(fpsVal)) sess.telemetry.fps = Math.round(fpsVal * 10) / 10;
+        } else if (ln.indexOf("speed=") === 0) {
+          var spVal = parseFloat(ln.slice(6).replace(/x$/i, ""));
+          if (isFinite(spVal) && spVal > 0) {
+            sess.telemetry.speed = Math.round(spVal * 100) / 100;
+            if (!chunk.paused && spVal < 1.1) {
+              if (!sess.telemetry.slowSince) sess.telemetry.slowSince = Date.now();
+              else if (!sess.telemetry.slowWarned && Date.now() - sess.telemetry.slowSince > 20000) {
+                sess.telemetry.slowWarned = true;
+                console.log("[hls] WARN velocidad baja (" + sess.telemetry.speed + "x, " + sess.telemetry.fps + " fps) en id=" + sess.hlsId + " mode=" + sess.modeLabel);
+                logPlaybackEvent({
+                  kind: "hls-slow",
+                  owner: sess.ownerKey || "anon",
+                  mode: sess.modeLabel,
+                  speed: sess.telemetry.speed,
+                  fps: sess.telemetry.fps,
+                });
+              }
+            } else {
+              sess.telemetry.slowSince = 0;
+            }
+          }
+        } else if (ln.indexOf("out_time_us=") === 0) {
+          var us = parseInt(ln.slice(12), 10);
+          if (isFinite(us) && us > 0) sess.telemetry.outTimeSec = Math.floor(us / 1000000);
+        }
+      }
+    });
+  }
+
   ff.stderr.on("data", function (c) {
     var line = String(c || "").trim();
-    if (line && !/deprecated pixel format|Skipping NAL unit/i.test(line)) {
+    if (!line) return;
+    if (/Will reconnect/i.test(line)) {
+      sess.telemetry.reconnects += 1;
+    }
+    if (!/deprecated pixel format|Skipping NAL unit|Could not find ref with POC|Error constructing the frame RPS|Skipping invalid undecodable NALU|Last message repeated/i.test(line)) {
       console.log("[hls/ff]", line.slice(0, 200));
     }
   });
@@ -834,15 +1002,17 @@ function scheduleNextChunk(sess, onReady) {
   chunk.pollTimer = setInterval(function () {
     if (chunk.aborted || sess.closed) return;
     ingestChunkSegments(sess, chunk);
-    if (isInitial && (sess.segments.length >= minInitialSegs || (sess.segments.length >= 1 && Date.now() - startedAt > 2500))) {
+    if (sess.segments.length >= 1 && !firstSegAt) firstSegAt = Date.now();
+    if (isInitial && (sess.segments.length >= minInitialSegs || (firstSegAt > 0 && Date.now() - firstSegAt > 1500))) {
       notifyReady(null, false);
     }
+    if (readyNotified) updateChunkThrottle(sess);
     if (!readyNotified && Date.now() > deadline) {
       abortChunk(chunk);
       if (sess.chunkInFlight === chunk) sess.chunkInFlight = null;
-      notifyReady(new Error("Timeout iniciando chunk HLS"));
+      notifyReady(new Error("Timeout iniciando stream HLS"));
     }
-  }, 90);
+  }, 70);
 
   ff.on("error", function (err) {
     if (chunk.aborted) return;
@@ -860,25 +1030,24 @@ function scheduleNextChunk(sess, onReady) {
     rmDirSafe(chunk.chunkDir);
 
     if (sess.closed) return;
-    if (code === 0) {
-      var reachedEof = useContinuous ||
-        chunk.publishedCount === 0 ||
-        (sess.entry.duration > 0 && sess.startOffset + sess.generatedDuration >= sess.entry.duration - 2.5) ||
-        (!sess.entry.duration && chunk.chunkPublishedDur < chunkDur * 0.4);
-      if (reachedEof) {
-        sess.endedCleanly = true;
-        writeMasterSessionPlaylist(sess);
-        if (typeof sess.onEndedCleanly === "function") sess.onEndedCleanly(sess.hlsId);
-      }
-      notifyReady(null, sess.endedCleanly);
-      if (!sess.endedCleanly) maybeScheduleMore(sess);
+    var nearEof = sess.entry.duration > 0 && (sess.startOffset + sess.generatedDuration >= sess.entry.duration - 4);
+    if (code === 0 || (nearEof && sess.segments.length > 0)) {
+      sess.endedCleanly = true;
+      writeMasterSessionPlaylist(sess);
+      if (typeof sess.onEndedCleanly === "function") sess.onEndedCleanly(sess.hlsId);
+      notifyReady(null, true);
       return;
     }
 
     if (!readyNotified) {
       return notifyReady(new Error("ffmpeg finalizó con código " + code));
     }
-    // Si falló un chunk posterior y hay plan de respaldo, degradar al siguiente plan
+    // Recuperación automática si el CDN cortó una conexión pausada o hubo un fallo a mitad del video
+    if (chunk.publishedCount > 0 && (sess.continuationRetries || 0) < 3) {
+      sess.continuationRetries = (sess.continuationRetries || 0) + 1;
+      console.log("[hls] recuperando stream continuo en " + Math.floor(sess.startOffset + sess.generatedDuration) + "s (intento " + sess.continuationRetries + "/3)");
+      return scheduleNextChunk(sess);
+    }
     if (sess.planIdx + 1 < sess.plans.length) {
       sess.planIdx += 1;
       scheduleNextChunk(sess);
@@ -887,10 +1056,14 @@ function scheduleNextChunk(sess, onReady) {
 }
 
 function maybeScheduleMore(sess) {
-  if (!sess || sess.closed || sess.endedCleanly || sess.chunkInFlight) return;
+  if (!sess || sess.closed || sess.endedCleanly) return;
+  if (sess.chunkInFlight) {
+    updateChunkThrottle(sess);
+    return;
+  }
   var playbackSec = Math.max(0, sess.lastRequestedSegIdx * HLS_SEGMENT_SECONDS);
   var aheadSec = sess.generatedDuration - playbackSec;
-  if (aheadSec < HLS_REFILL_THRESHOLD_SEC && aheadSec < HLS_TARGET_AHEAD_SEC) {
+  if (aheadSec < HLS_RESUME_AHEAD_SEC && (sess.continuationRetries || 0) < 3) {
     scheduleNextChunk(sess);
   }
 }
@@ -920,6 +1093,10 @@ function startHlsSession(entry, opts, cb) {
     plans: plans,
     planIdx: 0,
     modeLabel: "",
+    isFmp4: false,
+    initCopied: false,
+    bufferedUrl: "",
+    telemetry: { speed: 0, fps: 0, outTimeSec: 0, reconnects: 0, slowSince: 0, slowWarned: false },
     startOffset: Math.max(0, Number(opts && opts.start) || 0),
     segments: [],
     nextSegIndex: 0,
@@ -996,7 +1173,20 @@ function startHlsSession(entry, opts, cb) {
     });
   }
 
-  tryPlan(0);
+  if (opts && opts.skipReadAhead) {
+    tryPlan(0);
+  } else {
+    readAhead.ensureBuffer(entry.proxyPath, { isLive: false }, function (_, bufInfo) {
+      if (aborted || sess.closed) {
+        rmDirSafe(outDir);
+        return finishCb(new Error("Sesión cancelada"));
+      }
+      if (bufInfo && bufInfo.buffered && bufInfo.url) {
+        sess.bufferedUrl = bufInfo.url;
+      }
+      tryPlan(0);
+    });
+  }
 }
 
 function serveHlsFile(hlsId, filename, req, res) {
@@ -1010,7 +1200,7 @@ function serveHlsFile(hlsId, filename, req, res) {
   if (sess) {
     sess.lastAccessAt = Date.now();
     if (!sess.isLive) {
-      var segMatch = /^seg_(\d+)\.ts$/i.exec(filename);
+      var segMatch = /^seg_(\d+)\.(?:ts|m4s)$/i.exec(filename);
       if (segMatch) {
         var segIdx = parseInt(segMatch[1], 10);
         if (segIdx > sess.lastRequestedSegIdx) sess.lastRequestedSegIdx = segIdx;
@@ -1022,7 +1212,13 @@ function serveHlsFile(hlsId, filename, req, res) {
   }
 
   var isM3u8 = /\.m3u8$/i.test(filename);
-  var contentType = isM3u8 ? "application/vnd.apple.mpegurl; charset=utf-8" : "video/mp2t";
+  var contentType = isM3u8
+    ? "application/vnd.apple.mpegurl; charset=utf-8"
+    : /\.m4s$/i.test(filename)
+      ? "video/iso.segment"
+      : /\.mp4$/i.test(filename)
+        ? "video/mp4"
+        : "video/mp2t";
   var cacheControl = isM3u8 ? "no-cache, no-store" : "public, max-age=3600";
 
   fs.stat(hFile, function (err, stat) {
@@ -1130,20 +1326,21 @@ function streamDlnaTs(entry, req, res, callbacks) {
     }
   });
 
-  function tryPlan(idx) {
-    if (closed || res.writableEnded) return;
-    if (idx >= plans.length) {
-      if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
-      return res.end("Error streaming DLNA");
-    }
-    var plan = plans[idx];
-    var args = [];
-    pushCommonInputArgs(args, entry.proxyPath, {
-      useVaapi: plan.useVaapi,
-      hwDecode: plan.hwDecode,
-      start: entry.start || 0,
-      audio: entry.audio || 0,
-    });
+  function startDlnaWithSource(srcPath) {
+    function tryPlan(idx) {
+      if (closed || res.writableEnded) return;
+      if (idx >= plans.length) {
+        if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain" });
+        return res.end("Error streaming DLNA");
+      }
+      var plan = plans[idx];
+      var args = [];
+      pushCommonInputArgs(args, srcPath, {
+        useVaapi: plan.useVaapi,
+        hwDecode: plan.hwDecode,
+        start: entry.start || 0,
+        audio: entry.audio || 0,
+      });
     pushVideoEncodeArgs(args, plan, true, entry);
     var reencodedAudio = pushAudioEncodeArgs(args, entry, entry.audio || 0, !plan.transcode, plan.profile);
     var modeLabel = formatPlanLabel(plan, !reencodedAudio, entry, entry.audio || 0);
@@ -1208,9 +1405,14 @@ function streamDlnaTs(entry, req, res, callbacks) {
       if (!sentBytes && !res.headersSent && !closed) res.writeHead(502, { "Content-Type": "text/plain" });
       if (!res.writableEnded) res.end();
     });
+    }
+    tryPlan(0);
   }
 
-  tryPlan(0);
+  readAhead.ensureBuffer(entry.proxyPath, { isLive: false }, function (_, bufInfo) {
+    if (closed || res.writableEnded) return;
+    startDlnaWithSource((bufInfo && bufInfo.buffered && bufInfo.url) || entry.proxyPath);
+  });
 }
 
 // ============================================================================
@@ -1348,8 +1550,9 @@ function startLiveHlsSession(inputUrl, opts, cb) {
     livePlans.push({ transcode: false, useVaapi: false, hwDecode: false, maxHeight: 0, profile: profile });
   }
   if (HAS_VAAPI) {
-    livePlans.push({ transcode: true, useVaapi: true, hwDecode: true, maxHeight: maxHeight, profile: profile });
+    // En TV en Vivo priorizamos decodificación SW + codificación VA-API para evitar fallos VLD ante inicios mid-GOP
     livePlans.push({ transcode: true, useVaapi: true, hwDecode: false, maxHeight: maxHeight, profile: profile });
+    livePlans.push({ transcode: true, useVaapi: true, hwDecode: true, maxHeight: maxHeight, profile: profile });
   }
   livePlans.push({ transcode: true, useVaapi: false, hwDecode: false, maxHeight: maxHeight, profile: profile });
 
@@ -1414,7 +1617,7 @@ function startLiveHlsSession(inputUrl, opts, cb) {
       "-analyzeduration", "500000",
     ];
     if (/^https?:\/\//i.test(inputUrl)) {
-      args.push("-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4");
+      args.push("-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "4");
       if (/^https:/i.test(inputUrl)) args.push("-tls_verify", "0");
     }
     if (plan.useVaapi) {
@@ -1541,6 +1744,7 @@ function streamDlnaLiveTs(entry, req, res, callbacks) {
     plans.push({ transcode: false, useVaapi: false, hwDecode: false, maxHeight: 0, profile: profile });
   }
   if (HAS_VAAPI) {
+    plans.push({ transcode: true, useVaapi: true, hwDecode: false, maxHeight: entry.maxHeight || 0, profile: profile });
     plans.push({ transcode: true, useVaapi: true, hwDecode: true, maxHeight: entry.maxHeight || 0, profile: profile });
   }
   plans.push({ transcode: true, useVaapi: false, hwDecode: false, maxHeight: entry.maxHeight || 0, profile: profile });
@@ -1574,7 +1778,7 @@ function streamDlnaLiveTs(entry, req, res, callbacks) {
       "-probesize", "512K", "-analyzeduration", "500000",
     ];
     if (/^https?:\/\//i.test(entry.proxyPath)) {
-      args.push("-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "4");
+      args.push("-rw_timeout", "15000000", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "4");
       if (/^https:/i.test(entry.proxyPath)) args.push("-tls_verify", "0");
     }
     if (plan.useVaapi) {
@@ -1727,6 +1931,7 @@ function pruneIdleSessions() {
   Object.keys(probeCache).forEach(function (k) {
     if (now - probeCache[k].at > PROBE_TTL) delete probeCache[k];
   });
+  readAhead.pruneIdle();
 }
 
 function shutdownAll() {
@@ -1738,7 +1943,30 @@ function shutdownAll() {
   Object.keys(hlsSessions).forEach(stopHlsSession);
   Object.keys(activeWebMp4).forEach(killWebMp4);
   killActiveDlnaFf();
+  readAhead.shutdownAll();
   rmDirSafe(HLS_ROOT);
+}
+
+function getSessionTelemetry() {
+  return Object.keys(hlsSessions).map(function (id) {
+    var s = hlsSessions[id];
+    var playbackSec = Math.max(0, (s.lastRequestedSegIdx || 0) * HLS_SEGMENT_SECONDS);
+    var t = s.telemetry || {};
+    return {
+      hlsId: id,
+      owner: s.ownerKey || "anon",
+      isLive: !!s.isLive,
+      mode: s.modeLabel || "",
+      buffered: !!s.bufferedUrl,
+      speed: t.speed || 0,
+      fps: t.fps || 0,
+      generatedSec: Math.floor(s.generatedDuration || 0),
+      aheadSec: Math.max(0, Math.floor((s.generatedDuration || 0) - playbackSec)),
+      paused: !!(s.chunkInFlight && s.chunkInFlight.paused),
+      reconnects: t.reconnects || 0,
+      ended: !!s.endedCleanly,
+    };
+  });
 }
 
 module.exports = {
@@ -1773,6 +2001,7 @@ module.exports = {
   convertToShiftedSrt: convertToShiftedSrt,
   pruneIdleSessions: pruneIdleSessions,
   shutdownAll: shutdownAll,
+  getSessionTelemetry: getSessionTelemetry,
   getStats: function () {
     var activeFf = 0;
     Object.keys(hlsSessions).forEach(function (id) {
@@ -1784,6 +2013,8 @@ module.exports = {
       activeMp4: Object.keys(activeWebMp4).length,
       activeDlna: activeDlnaFf ? 1 : 0,
       cachedProbes: Object.keys(probeCache).length,
+      readAhead: readAhead.getStats(),
+      sessions: getSessionTelemetry(),
     };
   },
 };

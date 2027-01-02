@@ -113,6 +113,8 @@
   const dockAudioSelect = $("dock-audio-select");
   const dockSubWrap = $("dock-sub-wrap");
   const dockSubSelect = $("dock-sub-select");
+  const dockMuteBtn = $("dock-mute-btn");
+  const dockVolIcon = $("dock-vol-icon");
   const dockVol = $("dock-vol");
   const toastEl = $("toast");
 
@@ -146,6 +148,7 @@
     detailCache: {},
     activeCategory: "all",
     filters: { genre: "all", year: "all", sort: "relevance" },
+    filtersOpen: false,
     baseRoute: { view: "home", params: {} },
     openDetailId: "",
     searchAbort: null,
@@ -191,6 +194,14 @@
       pendingSeekTarget: null,
       seekTimer: null,
       seekingInFlight: false,
+      volDragging: false,
+      volLockUntil: 0,
+      volTimer: null,
+      volPendingVal: null,
+      volLastSent: null,
+      volLastSentAt: 0,
+      volSeq: 0,
+      preMuteVol: 0.7,
       pollTimer: null,
       opNonce: 0,
     },
@@ -614,6 +625,15 @@
     const f = state.filters || {};
     return (f.genre && f.genre !== "all") || (f.year && f.year !== "all") || (f.sort && f.sort !== "relevance");
   }
+  function countActiveFilters(activeCategory) {
+    const f = state.filters;
+    let n = 0;
+    if (f.genre && f.genre !== "all") n++;
+    if (f.year && f.year !== "all") n++;
+    if (f.sort && f.sort !== "relevance") n++;
+    if (activeCategory && activeCategory !== "all") n++;
+    return n;
+  }
   function renderCombinedFilterBar(opts) {
     if (!filterBarEl) return;
     const items = opts.items || [];
@@ -639,40 +659,31 @@
       ["newest", "Más recientes"],
       ["az", "A–Z"],
     ];
+    const activeCat = opts.activeCategory && opts.activeCategory !== "all" ? opts.activeCategory : "";
+    const activeCount = countActiveFilters(activeCat);
 
-    filterBarEl.classList.add("has-controls");
+    filterBarEl.classList.add("has-controls", "is-collapsible");
     filterBarEl.innerHTML = "";
 
-    const controls = document.createElement("div");
-    controls.className = "filter-controls-row";
-    controls.innerHTML = `
-      <label class="filter-select-field ${f.genre !== "all" ? "active" : ""}" title="Filtrar por género">
-        <span class="ms" aria-hidden="true">category</span>
-        <select data-filter="genre" aria-label="Filtrar por género">
-          <option value="all">Género: Todos</option>
-          ${genres.map((g) => `<option value="${esc(g)}" ${f.genre.toLowerCase() === g.toLowerCase() ? "selected" : ""}>${esc(g)}</option>`).join("")}
-        </select>
-      </label>
-      <label class="filter-select-field ${f.year !== "all" ? "active" : ""}" title="Filtrar por año">
-        <span class="ms" aria-hidden="true">calendar_month</span>
-        <select data-filter="year" aria-label="Filtrar por año">
-          <option value="all">Año: Todos</option>
-          ${years.map((y) => `<option value="${esc(y)}" ${String(f.year) === y ? "selected" : ""}>${esc(y)}</option>`).join("")}
-        </select>
-      </label>
-      <label class="filter-select-field ${f.sort !== "relevance" ? "active" : ""}" title="Ordenar resultados">
-        <span class="ms" aria-hidden="true">sort</span>
-        <select data-filter="sort" aria-label="Ordenar resultados">
-          ${sortOptions.map(([val, label]) => `<option value="${val}" ${f.sort === val ? "selected" : ""}>Orden: ${label}</option>`).join("")}
-        </select>
-      </label>
+    // Barra compacta siempre visible (1 sola fila limpia)
+    const compactRow = document.createElement("div");
+    compactRow.className = "filter-compact-row";
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "md-filter-chip filter-toggle-btn" + (state.filtersOpen ? " open" : "") + (activeCount > 0 ? " active" : "");
+    toggleBtn.setAttribute("aria-expanded", String(!!state.filtersOpen));
+    toggleBtn.innerHTML = `
+      <span class="ms" aria-hidden="true">tune</span>
+      <span>Filtros</span>
+      ${activeCount > 0 ? `<span class="filter-count-badge">${activeCount}</span>` : ""}
+      <span class="ms filter-chevron" aria-hidden="true">${state.filtersOpen ? "expand_less" : "expand_more"}</span>
     `;
+    compactRow.appendChild(toggleBtn);
 
     if (opts.typeOptions && opts.typeOptions.length) {
       const typeWrap = document.createElement("div");
-      typeWrap.style.display = "inline-flex";
-      typeWrap.style.gap = "6px";
-      typeWrap.style.flexWrap = "wrap";
+      typeWrap.className = "filter-inline-group";
       opts.typeOptions.forEach(([val, label]) => {
         const b = document.createElement("button");
         b.type = "button";
@@ -683,8 +694,91 @@
         };
         typeWrap.appendChild(b);
       });
-      controls.appendChild(typeWrap);
+      compactRow.appendChild(typeWrap);
     }
+
+    // Chips removibles de filtros activos visibles incluso con el desplegable cerrado
+    if (activeCount > 0) {
+      const addChip = (labelTxt, onRemove) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "filter-active-chip";
+        chip.innerHTML = `<span>${esc(labelTxt)}</span><span class="ms" aria-hidden="true">close</span>`;
+        chip.onclick = onRemove;
+        compactRow.appendChild(chip);
+      };
+      if (f.genre !== "all") addChip(`Género: ${f.genre}`, () => { state.filters.genre = "all"; if (opts.onChange) opts.onChange(); });
+      if (f.year !== "all") addChip(`Año: ${f.year}`, () => { state.filters.year = "all"; if (opts.onChange) opts.onChange(); });
+      if (f.sort !== "relevance") {
+        const lbl = (sortOptions.find(([v]) => v === f.sort) || [f.sort, f.sort])[1];
+        addChip(`Orden: ${lbl}`, () => { state.filters.sort = "relevance"; if (opts.onChange) opts.onChange(); });
+      }
+      if (activeCat) {
+        addChip(`Fila: ${activeCat}`, () => { if (typeof opts.onCategorySelect === "function") opts.onCategorySelect("all"); });
+      }
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "md-filter-chip filter-clear-all";
+      clearBtn.innerHTML = '<span class="ms" aria-hidden="true">filter_alt_off</span><span>Limpiar</span>';
+      clearBtn.onclick = () => {
+        state.filters = { genre: "all", year: "all", sort: "relevance" };
+        if (activeCat && typeof opts.onCategorySelect === "function") opts.onCategorySelect("all");
+        else if (typeof opts.onChange === "function") opts.onChange();
+      };
+      compactRow.appendChild(clearBtn);
+    }
+
+    filterBarEl.appendChild(compactRow);
+
+    // Panel desplegable con los selectores (Género, Año, Orden, Fila)
+    const panel = document.createElement("div");
+    panel.className = "filter-drawer-panel" + (state.filtersOpen ? "" : " hidden");
+
+    const controls = document.createElement("div");
+    controls.className = "filter-controls-row";
+    const selectsHtml = [];
+    if (genres.length) {
+      selectsHtml.push(`
+        <label class="filter-select-field ${f.genre !== "all" ? "active" : ""}" title="Filtrar por género">
+          <span class="ms" aria-hidden="true">category</span>
+          <select data-filter="genre" aria-label="Filtrar por género">
+            <option value="all">Género: Todos</option>
+            ${genres.map((g) => `<option value="${esc(g)}" ${f.genre.toLowerCase() === g.toLowerCase() ? "selected" : ""}>${esc(g)}</option>`).join("")}
+          </select>
+        </label>
+      `);
+    }
+    if (years.length > 1) {
+      selectsHtml.push(`
+        <label class="filter-select-field ${f.year !== "all" ? "active" : ""}" title="Filtrar por año">
+          <span class="ms" aria-hidden="true">calendar_month</span>
+          <select data-filter="year" aria-label="Filtrar por año">
+            <option value="all">Año: Todos</option>
+            ${years.map((y) => `<option value="${esc(y)}" ${String(f.year) === y ? "selected" : ""}>${esc(y)}</option>`).join("")}
+          </select>
+        </label>
+      `);
+    }
+    selectsHtml.push(`
+      <label class="filter-select-field ${f.sort !== "relevance" ? "active" : ""}" title="Ordenar resultados">
+        <span class="ms" aria-hidden="true">sort</span>
+        <select data-filter="sort" aria-label="Ordenar resultados">
+          ${sortOptions.map(([val, label]) => `<option value="${val}" ${f.sort === val ? "selected" : ""}>Orden: ${label}</option>`).join("")}
+        </select>
+      </label>
+    `);
+    if (opts.categoryNames && opts.categoryNames.length) {
+      selectsHtml.push(`
+        <label class="filter-select-field ${activeCat ? "active" : ""}" title="Filtrar por fila">
+          <span class="ms" aria-hidden="true">view_agenda</span>
+          <select data-filter-row="1" aria-label="Filtrar por fila">
+            <option value="all">Fila: Todas (${opts.categoryNames.length})</option>
+            ${opts.categoryNames.map((name) => `<option value="${esc(name)}" ${opts.activeCategory === name ? "selected" : ""}>${esc(name)}</option>`).join("")}
+          </select>
+        </label>
+      `);
+    }
+    controls.innerHTML = selectsHtml.join("");
 
     controls.querySelectorAll("select[data-filter]").forEach((sel) => {
       sel.onchange = () => {
@@ -692,67 +786,25 @@
         if (typeof opts.onChange === "function") opts.onChange();
       };
     });
-    filterBarEl.appendChild(controls);
-
-    if (hasActiveFilters()) {
-      const activeRow = document.createElement("div");
-      activeRow.className = "filter-controls-row";
-      const label = document.createElement("span");
-      label.className = "md-section-label";
-      label.textContent = "Filtros activos:";
-      activeRow.appendChild(label);
-      const addChip = (labelTxt, clearPatch) => {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "filter-active-chip";
-        chip.innerHTML = `<span>${esc(labelTxt)}</span><span class="ms" aria-hidden="true">close</span>`;
-        chip.onclick = () => {
-          Object.assign(state.filters, clearPatch);
-          if (typeof opts.onChange === "function") opts.onChange();
-        };
-        activeRow.appendChild(chip);
+    const rowSel = controls.querySelector("select[data-filter-row]");
+    if (rowSel) {
+      rowSel.onchange = () => {
+        if (typeof opts.onCategorySelect === "function") opts.onCategorySelect(rowSel.value || "all");
       };
-      if (f.genre !== "all") addChip(`Género: ${f.genre}`, { genre: "all" });
-      if (f.year !== "all") addChip(`Año: ${f.year}`, { year: "all" });
-      if (f.sort !== "relevance") {
-        const lbl = (sortOptions.find(([v]) => v === f.sort) || [f.sort, f.sort])[1];
-        addChip(`Orden: ${lbl}`, { sort: "relevance" });
-      }
-      const clearBtn = document.createElement("button");
-      clearBtn.type = "button";
-      clearBtn.className = "md-filter-chip filter-clear-all";
-      clearBtn.innerHTML = '<span class="ms" aria-hidden="true">filter_alt_off</span><span>Limpiar filtros</span>';
-      clearBtn.onclick = () => {
-        state.filters = { genre: "all", year: "all", sort: "relevance" };
-        if (typeof opts.onChange === "function") opts.onChange();
-      };
-      activeRow.appendChild(clearBtn);
-      filterBarEl.appendChild(activeRow);
     }
 
-    if (opts.categoryNames && opts.categoryNames.length) {
-      const row = document.createElement("div");
-      row.className = "catalog-group";
-      const lbl = document.createElement("span");
-      lbl.className = "md-section-label";
-      lbl.textContent = "Filas:";
-      row.appendChild(lbl);
-      const allBtn = document.createElement("button");
-      allBtn.type = "button";
-      allBtn.className = "md-filter-chip" + ((!opts.activeCategory || opts.activeCategory === "all") ? " active" : "");
-      allBtn.textContent = "Todas las filas";
-      allBtn.onclick = () => { if (typeof opts.onCategorySelect === "function") opts.onCategorySelect("all"); };
-      row.appendChild(allBtn);
-      opts.categoryNames.forEach((name) => {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = "md-filter-chip" + (opts.activeCategory === name ? " active" : "");
-        b.textContent = name;
-        b.onclick = () => { if (typeof opts.onCategorySelect === "function") opts.onCategorySelect(name); };
-        row.appendChild(b);
-      });
-      filterBarEl.appendChild(row);
-    }
+    panel.appendChild(controls);
+    filterBarEl.appendChild(panel);
+
+    toggleBtn.onclick = () => {
+      state.filtersOpen = !state.filtersOpen;
+      panel.classList.toggle("hidden", !state.filtersOpen);
+      toggleBtn.classList.toggle("open", state.filtersOpen);
+      toggleBtn.setAttribute("aria-expanded", String(state.filtersOpen));
+      const chev = toggleBtn.querySelector(".filter-chevron");
+      if (chev) chev.textContent = state.filtersOpen ? "expand_less" : "expand_more";
+    };
+
     filterBarEl.classList.remove("hidden");
   }
 
@@ -870,6 +922,7 @@
       syncSearchClearBtn();
     }
     state.filters = { genre: "all", year: "all", sort: "relevance" };
+    state.filtersOpen = false;
     state.activeCategory = "all";
     if (searchPopover) searchPopover.classList.add("hidden");
     const labels = { home: "Inicio", movies: "Películas", series: "Series", livetv: "TV en Vivo", anime: "Anime", kids: "Infantil", explore: "Explorar", mylist: "Mi Lista", catalogs: "Plataformas", search: "Búsqueda" };
@@ -1628,7 +1681,7 @@
     catalogBarEl.classList.add("hidden");
     exploreBarEl.classList.add("hidden");
     filterBarEl.classList.add("hidden");
-    filterBarEl.classList.remove("has-controls");
+    filterBarEl.classList.remove("has-controls", "is-collapsible");
     filterBarEl.innerHTML = "";
     loadMoreWrapEl.classList.add("hidden");
   }
@@ -2237,7 +2290,7 @@
     }
   }
 
-  // ==================== TV EN VIVO (CANALES + CAST A TV) ====================
+  // ==================== TV EN VIVO (CANALES + STREAM WEB + CAST A TV) ====================
   const liveTvState = {
     categories: [],
     activeColumnId: "",
@@ -2247,7 +2300,7 @@
 
   function castLiveChannel(channel, channelList) {
     if (!channel || !channel.channelCode) return;
-    const list = Array.isArray(channelList) && channelList.length ? channelList : [channel];
+    const list = Array.isArray(channelList) && channelList.length ? channelList : (liveTvState.channels.length ? liveTvState.channels : [channel]);
     const idx = list.findIndex((c) => c && c.channelCode === channel.channelCode);
     const payload = {
       isLive: true,
@@ -2263,14 +2316,16 @@
       channelIndex: idx >= 0 ? idx : 0,
       maxHeight: (state.prefs && state.prefs.maxHeight) || 0,
     };
-    if (state.cast.selectedDevice && state.cast.selectedDevice.host) {
-      return sendToTv(state.cast.selectedDevice, payload);
-    }
-    openCastModal(payload);
+    requestCastPayload(payload, { direct: true });
   }
 
-  async function openLivePlayer(channel) {
+  async function openLivePlayer(channel, channelList, forceTranscode = false) {
     if (!channel || !channel.channelCode) return;
+    const list = Array.isArray(channelList) && channelList.length
+      ? channelList
+      : (state.player.liveChannels && state.player.liveChannels.length ? state.player.liveChannels : (liveTvState.channels.length ? liveTvState.channels : [channel]));
+    const chIdx = list.findIndex((c) => c && c.channelCode === channel.channelCode);
+
     const wasActive = state.player.active;
     if (!wasActive) {
       const hs = history.state || { base: state.baseRoute };
@@ -2279,27 +2334,59 @@
       history.pushState(nextState, "", location.pathname + location.search);
     }
     playerOverlay.classList.remove("hidden");
+    playerOverlay.classList.add("is-live");
     document.body.style.overflow = "hidden";
     state.player.active = true;
     state.player.isLive = true;
+    state.player.item = null;
+    state.player.liveChannel = channel;
+    state.player.liveChannels = list;
+    state.player.liveIndex = chIdx >= 0 ? chIdx : 0;
     state.player.contentId = "live:" + channel.channelCode;
     state.player.seriesId = "";
     state.player.duration = 0;
     state.player.seekOffset = 0;
     state.player.playNonce = (state.player.playNonce || 0) + 1;
     const nonce = state.player.playNonce;
+    preparePrefsForPlayback();
     activateFocusTrap("player", playerOverlay, btnPlayPause || $("player-close"));
 
     playerTitleEl.textContent = channel.name || channel.channelCode;
-    playerSubEl.textContent = "TV en Vivo";
-    playerCodecEl.textContent = "Sintonizando canal...";
-    if (resWrap) resWrap.classList.add("hidden");
+    playerSubEl.textContent = "TV en Vivo" + (channel.index ? ` · Canal #${channel.index}` : "");
+    playerCodecEl.textContent = forceTranscode ? "Modo compatibilidad VA-API..." : "Sintonizando canal...";
+    timeCurrentEl.textContent = "EN VIVO";
+    timeTotalEl.textContent = "LIVE";
+
+    // Habilitar selector de resolución también en TV en Vivo
+    if (resSelect && resWrap) {
+      resSelect.innerHTML = [
+        { label: "Auto / Original", value: 0 },
+        { label: "1080p HD", value: 1080 },
+        { label: "720p Fluido", value: 720 },
+        { label: "480p Ahorro", value: 480 },
+      ].map((p) => `<option value="${p.value}">${p.label}</option>`).join("");
+      state.player.maxHeight = Number(state.prefs && state.prefs.maxHeight) || 0;
+      resSelect.value = String(state.player.maxHeight);
+      resWrap.classList.remove("hidden");
+    }
+    if (qualityWrap) qualityWrap.classList.add("hidden");
+    if (audioWrap) audioWrap.classList.add("hidden");
+    if (playerEpsToggle) playerEpsToggle.classList.add("hidden");
+    if (btnNextEp) {
+      const hasZap = list.length > 1;
+      btnNextEp.classList.toggle("hidden", !hasZap);
+      btnNextEp.title = "Siguiente canal";
+      const lbl = btnNextEp.querySelector("span:last-child");
+      if (lbl) lbl.textContent = "Sig. canal";
+    }
+
     destroyMediaSource();
-    showPlayerLoading("Conectando con señal en vivo...");
+    showPlayerLoading(forceTranscode ? "Activando modo compatible VA-API..." : `Conectando con ${channel.name || "canal en vivo"}...`);
 
     try {
-      const maxH = (state.prefs && state.prefs.maxHeight) || 0;
-      const r = await fetch(`/api/live/resolve?channelCode=${encodeURIComponent(channel.channelCode)}&maxHeight=${maxH}&sid=${encodeURIComponent(CLIENT_SID)}`).then((x) => x.json());
+      const maxH = state.player.maxHeight || 0;
+      const ft = forceTranscode ? "&forceTranscode=1" : "";
+      const r = await fetch(`/api/live/resolve?channelCode=${encodeURIComponent(channel.channelCode)}&maxHeight=${maxH}${ft}&sid=${encodeURIComponent(CLIENT_SID)}`).then((x) => x.json());
       if (nonce !== state.player.playNonce || !state.player.active) return;
       if (!r || !r.ok || !r.hlsUrl) {
         return showPlayerError((r && r.error) || "No se pudo sintonizar el canal en vivo.");
@@ -2307,12 +2394,15 @@
       state.player.usingHls = true;
       playerCodecEl.textContent = `${r.modeLabel || "LIVE"} · EN VIVO`;
       if (window.Hls && Hls.isSupported()) {
+        let mediaErrCount = 0;
         state.hls = new Hls({
           enableWorker: true,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 8,
+          liveSyncDurationCount: 2,
+          liveMaxLatencyDurationCount: 6,
           manifestLoadingMaxRetry: 8,
+          manifestLoadingRetryDelay: 350,
           fragLoadingMaxRetry: 8,
+          fragLoadingRetryDelay: 350,
         });
         state.hls.loadSource(r.hlsUrl);
         state.hls.attachMedia(videoEl);
@@ -2321,9 +2411,21 @@
         });
         state.hls.on(Hls.Events.ERROR, (_, data) => {
           if (!data || !data.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) state.hls.startLoad();
-          else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) state.hls.recoverMediaError();
-          else showPlayerError("Se perdió la señal del canal en vivo.");
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            state.hls.startLoad();
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            mediaErrCount++;
+            if (mediaErrCount <= 1) {
+              state.hls.recoverMediaError();
+              return;
+            }
+            if (!forceTranscode) {
+              return openLivePlayer(channel, list, true);
+            }
+          }
+          showPlayerError("Se perdió la señal del canal en vivo.");
         });
       } else {
         videoEl.src = r.hlsUrl;
@@ -2336,86 +2438,160 @@
     }
   }
 
-  function renderLiveChannelsGrid() {
-    contentRootEl.innerHTML = "";
+  function renderLiveChannelCards(gridWrap, countBadge) {
     const q = (liveTvState.filterQuery || "").trim().toLowerCase();
     const visible = q
-      ? liveTvState.channels.filter((c) => String(c.name || "").toLowerCase().includes(q))
+      ? liveTvState.channels.filter((c) => String(c.name || "").toLowerCase().includes(q) || String(c.index || "").includes(q))
       : liveTvState.channels;
 
-    const toolbar = document.createElement("div");
-    toolbar.className = "live-toolbar";
-    toolbar.innerHTML = `
-      <h2 class="row-title" style="margin:0;">TV en Vivo (${visible.length} canales)</h2>
-      <input type="search" class="live-search-input" id="live-filter-input" placeholder="Filtrar canales por nombre..." value="${esc(liveTvState.filterQuery)}">
-    `;
-    contentRootEl.appendChild(toolbar);
-    const inp = toolbar.querySelector("#live-filter-input");
-    inp.addEventListener("input", () => {
-      liveTvState.filterQuery = inp.value;
-      renderLiveChannelsGrid();
-      const again = $("live-filter-input");
-      if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
-    });
+    if (countBadge) countBadge.textContent = `${visible.length} ${visible.length === 1 ? "canal" : "canales"}`;
+    gridWrap.innerHTML = "";
 
     if (!visible.length) {
       const empty = document.createElement("div");
       empty.className = "empty-state";
-      empty.textContent = q ? "No hay canales que coincidan con tu filtro." : "No se encontraron canales disponibles en esta categoría.";
-      contentRootEl.appendChild(empty);
+      empty.innerHTML = `
+        <span class="ms" style="font-size:40px;opacity:0.55;display:block;margin-bottom:8px;">live_tv</span>
+        <div>${q ? "No hay canales que coincidan con tu búsqueda." : "No se encontraron canales disponibles en esta categoría."}</div>
+      `;
+      gridWrap.appendChild(empty);
       return;
     }
 
     const grid = document.createElement("div");
     grid.className = "live-grid";
     visible.forEach((ch) => {
-      const card = document.createElement("div");
+      const card = document.createElement("article");
       card.className = "live-card";
-      const logoHtml = ch.logo
-        ? `<img class="live-logo" loading="lazy" referrerpolicy="no-referrer" src="${esc(ch.logo)}" alt="" onerror="this.style.display='none'">`
-        : `<div class="live-logo-fallback"><span class="ms">tv</span></div>`;
+      const chNumHtml = ch.index ? `<span class="live-ch-num">#${esc(ch.index)}</span>` : "";
+      const uhdHtml = ch.uhd ? '<span class="live-uhd-badge">FHD</span>' : "";
       card.innerHTML = `
-        <div class="live-card-top">
-          ${logoHtml}
+        <div class="live-card-top" role="button" tabindex="0" title="Reproducir ${esc(ch.name)}">
+          <div class="live-logo-box">
+            <div class="live-logo-fallback"><span class="ms">live_tv</span></div>
+            ${ch.logo ? `<img class="live-logo" loading="lazy" referrerpolicy="no-referrer" src="${esc(ch.logo)}" alt="${esc(ch.name)}">` : ""}
+          </div>
           <div class="live-card-info">
             <div class="live-card-name" title="${esc(ch.name)}">${esc(ch.name)}</div>
             <div class="live-card-meta">
-              <span class="live-badge">EN VIVO</span>
-              ${ch.uhd ? "<span>HD/UHD</span>" : ""}
+              <span class="live-badge"><span class="live-badge-dot"></span>EN VIVO</span>
+              ${uhdHtml}
+              ${chNumHtml}
             </div>
           </div>
         </div>
         <div class="live-card-actions">
           <button type="button" class="md-filled-btn md-btn-sm live-watch-btn"><span class="ms">play_arrow</span><span>Ver</span></button>
-          <button type="button" class="md-tonal-btn md-btn-sm live-cast-btn" title="Enviar canal a Google TV / Samsung / Roku"><span class="ms">cast</span><span>TV</span></button>
+          <button type="button" class="md-tonal-btn md-btn-sm live-cast-btn" title="Enviar canal a Google TV, Samsung o Roku"><span class="ms">cast</span><span>Enviar a TV</span></button>
         </div>
       `;
-      card.querySelector(".live-watch-btn").onclick = () => openLivePlayer(ch);
+
+      const img = card.querySelector(".live-logo");
+      if (img) {
+        img.addEventListener("load", () => {
+          img.classList.add("loaded");
+        });
+        img.addEventListener("error", () => {
+          if (!img.dataset.retried && ch.logo && /^https?:\/\//i.test(ch.logo)) {
+            img.dataset.retried = "1";
+            img.src = `/api/img?u=${encodeURIComponent(ch.logo)}`;
+          } else {
+            img.remove();
+          }
+        });
+      }
+
+      const openCh = () => openLivePlayer(ch, visible);
+      const topEl = card.querySelector(".live-card-top");
+      topEl.onclick = openCh;
+      topEl.onkeydown = (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); openCh(); }
+      };
+      card.querySelector(".live-watch-btn").onclick = openCh;
       card.querySelector(".live-cast-btn").onclick = () => castLiveChannel(ch, visible);
       grid.appendChild(card);
     });
-    contentRootEl.appendChild(grid);
+    gridWrap.appendChild(grid);
+  }
+
+  function renderLiveChannelsGrid() {
+    contentRootEl.innerHTML = "";
+    const toolbar = document.createElement("div");
+    toolbar.className = "live-toolbar";
+    const catSelectHtml = liveTvState.categories.length
+      ? `<label class="filter-select-field live-cat-select-wrap" title="Elegir categoría de canales">
+           <span class="ms" aria-hidden="true">category</span>
+           <select id="live-cat-select" aria-label="Categoría de TV en Vivo">
+             ${liveTvState.categories.map((c) => `<option value="${esc(c.id)}" ${String(c.id) === String(liveTvState.activeColumnId) ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+           </select>
+         </label>`
+      : "";
+    toolbar.innerHTML = `
+      <div class="live-toolbar-title">
+        <span class="live-title-dot"></span>
+        <h2 class="row-title" style="margin:0;">TV en Vivo</h2>
+        <span class="live-count-pill" id="live-count-pill">${liveTvState.channels.length} canales</span>
+      </div>
+      <div class="live-toolbar-controls">
+        ${catSelectHtml}
+        <div class="live-search-wrap">
+          <span class="ms live-search-icon" aria-hidden="true">search</span>
+          <input type="search" class="live-search-input" id="live-filter-input" placeholder="Buscar canal..." value="${esc(liveTvState.filterQuery)}" autocomplete="off">
+          <button type="button" class="live-search-clear ${liveTvState.filterQuery ? "" : "hidden"}" id="live-filter-clear" aria-label="Limpiar filtro">
+            <span class="ms">close</span>
+          </button>
+        </div>
+      </div>
+    `;
+    const gridWrap = document.createElement("div");
+    gridWrap.id = "live-grid-wrap";
+    contentRootEl.appendChild(toolbar);
+    contentRootEl.appendChild(gridWrap);
+
+    const catSel = toolbar.querySelector("#live-cat-select");
+    if (catSel) {
+      catSel.onchange = () => loadLiveCategoryChannels(catSel.value);
+    }
+    const inp = toolbar.querySelector("#live-filter-input");
+    const clr = toolbar.querySelector("#live-filter-clear");
+    const countPill = toolbar.querySelector("#live-count-pill");
+
+    const applyFilter = () => {
+      liveTvState.filterQuery = inp.value;
+      if (clr) clr.classList.toggle("hidden", !inp.value);
+      renderLiveChannelCards(gridWrap, countPill);
+    };
+    inp.addEventListener("input", applyFilter);
+    if (clr) {
+      clr.onclick = () => {
+        inp.value = "";
+        applyFilter();
+        inp.focus();
+      };
+    }
+
+    renderLiveChannelCards(gridWrap, countPill);
   }
 
   async function loadLiveCategoryChannels(columnId) {
     liveTvState.activeColumnId = String(columnId || "");
-    showStatus("Cargando canales en vivo...");
+    setStatusBar("Cargando canales en vivo...");
     contentRootEl.innerHTML = '<div class="md-inline-loading"><div class="md-spinner"></div>Cargando canales en vivo...</div>';
     try {
-      const url = `/api/live/channels?columnId=${encodeURIComponent(liveTvState.activeColumnId || "76182")}&page=1&pageSize=150`;
+      const url = `/api/live/channels?columnId=${encodeURIComponent(liveTvState.activeColumnId || "76182")}&all=1`;
       const data = await fetch(url).then((r) => r.json());
       if (state.view !== "livetv") return;
       if (!data || !data.ok) {
-        hideStatus();
+        setStatusBar("");
         contentRootEl.innerHTML = `<div class="empty-state">No se pudieron cargar los canales: ${esc((data && data.error) || "error de conexión")}</div>`;
         return;
       }
       liveTvState.channels = Array.isArray(data.channels) ? data.channels : [];
-      hideStatus();
+      setStatusBar("");
       renderLiveChannelsGrid();
     } catch (e) {
       if (state.view !== "livetv") return;
-      hideStatus();
+      setStatusBar("");
       contentRootEl.innerHTML = `<div class="empty-state">Error cargando canales en vivo: ${esc(e.message)}</div>`;
     }
   }
@@ -2423,13 +2599,9 @@
   async function loadLiveTvView() {
     state.view = "livetv";
     setActiveNav("livetv");
+    resetSectionBars();
     heroEl.classList.add("hidden");
-    platformStripEl.classList.add("hidden");
-    catalogBarEl.classList.add("hidden");
-    exploreBarEl.classList.add("hidden");
-    loadMoreWrap.classList.add("hidden");
-    filterBarEl.innerHTML = "";
-    filterBarEl.classList.add("hidden");
+    updateResumeStripForView("livetv");
     contentRootEl.innerHTML = '<div class="md-inline-loading"><div class="md-spinner"></div>Cargando categorías de TV en Vivo...</div>';
 
     try {
@@ -2441,26 +2613,6 @@
         }
       }
       if (liveTvState.categories.length) {
-        filterBarEl.innerHTML = "";
-        const row = document.createElement("div");
-        row.className = "chip-row";
-        liveTvState.categories.forEach((cat, idx) => {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          const isAct = liveTvState.activeColumnId
-            ? String(cat.id) === String(liveTvState.activeColumnId)
-            : idx === 0;
-          btn.className = "md-filter-chip" + (isAct ? " active" : "");
-          btn.textContent = cat.name;
-          btn.onclick = () => {
-            row.querySelectorAll(".md-filter-chip").forEach((b) => b.classList.remove("active"));
-            btn.classList.add("active");
-            loadLiveCategoryChannels(cat.id);
-          };
-          row.appendChild(btn);
-        });
-        filterBarEl.appendChild(row);
-        filterBarEl.classList.remove("hidden");
         const initialId = liveTvState.activeColumnId || liveTvState.categories[0].id;
         await loadLiveCategoryChannels(initialId);
       } else {
@@ -3014,8 +3166,16 @@
       }
     }
     playerOverlay.classList.remove("hidden");
+    playerOverlay.classList.remove("is-live");
     document.body.style.overflow = "hidden";
     state.player.active = true;
+    state.player.isLive = false;
+    state.player.liveChannel = null;
+    if (btnNextEp) {
+      btnNextEp.title = "Siguiente episodio";
+      const lbl = btnNextEp.querySelector("span:last-child");
+      if (lbl) lbl.textContent = "Siguiente";
+    }
     state.player.contentId = contentId;
     state.player.seriesId = seriesId || "";
     state.player.duration = hintDuration || 0;
@@ -3187,12 +3347,16 @@
             enableWorker: true,
             lowLatencyMode: false,
             startFragPrefetch: true,
-            maxBufferLength: 18,
-            maxMaxBufferLength: 32,
+            maxBufferLength: 30,
+            maxMaxBufferLength: 60,
+            backBufferLength: 30,
+            nudgeMaxRetry: 6,
             manifestLoadingMaxRetry: 6,
+            manifestLoadingRetryDelay: 300,
             levelLoadingMaxRetry: 6,
+            levelLoadingRetryDelay: 300,
             fragLoadingMaxRetry: 6,
-            fragLoadingRetryDelay: 500,
+            fragLoadingRetryDelay: 300,
           });
           state.hls.loadSource(hData.hlsUrl);
           state.hls.attachMedia(videoEl);
@@ -3335,6 +3499,8 @@
     clearAutoNext();
     releaseWakeLock();
     state.player.active = false;
+    state.player.isLive = false;
+    state.player.liveChannel = null;
     state.player.playing = false;
     state.player.playNonce++;
     if (state.player.seekTimer) { clearTimeout(state.player.seekTimer); state.player.seekTimer = null; }
@@ -3343,6 +3509,7 @@
     fetch(`/api/stream-stop?sid=${encodeURIComponent(CLIENT_SID)}`).catch(() => {});
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     playerOverlay.classList.add("hidden");
+    playerOverlay.classList.remove("is-live");
     playerEpsDrawer.classList.add("hidden");
     const playerOptsMenu = $("player-options-menu");
     if (playerOptsMenu && playerOptsMenu.matches && playerOptsMenu.matches(":popover-open")) {
@@ -3572,7 +3739,14 @@
       pokePlayerControls();
     };
   }
-  btnNextEp.onclick = () => goToNextEpisode();
+  btnNextEp.onclick = () => {
+    if (state.player.isLive && state.player.liveChannels && state.player.liveChannels.length > 1) {
+      const list = state.player.liveChannels;
+      const nextIdx = ((state.player.liveIndex || 0) + 1) % list.length;
+      return openLivePlayer(list[nextIdx], list);
+    }
+    goToNextEpisode();
+  };
 
   btnMute.onclick = () => {
     videoEl.muted = !videoEl.muted;
@@ -3602,6 +3776,9 @@
   resSelect.addEventListener("change", () => {
     state.player.maxHeight = parseInt(resSelect.value, 10) || 0;
     savePrefs({ maxHeight: state.player.maxHeight });
+    if (state.player.isLive && state.player.liveChannel) {
+      return openLivePlayer(state.player.liveChannel, state.player.liveChannels, state.player.maxHeight > 0);
+    }
     startStreamPlayback(getRealCurrentTime());
   });
   audioSelect.addEventListener("change", () => {
@@ -3932,6 +4109,7 @@
             profileId: device.profileId || "",
             contentId: payload.contentId,
             seriesId: payload.seriesId || "",
+            webToken: payload.webToken || "",
             episodes: payload.episodes || [],
             seasons: payload.seasons || [],
             epIndex: payload.epIndex,
@@ -3971,8 +4149,13 @@
     const nonce = isReload ? ++state.cast.opNonce : state.cast.opNonce;
     if (isStop) {
       if (state.cast.seekTimer) { clearTimeout(state.cast.seekTimer); state.cast.seekTimer = null; }
+      if (state.cast.volTimer) { clearTimeout(state.cast.volTimer); state.cast.volTimer = null; }
       state.cast.pendingSeekTarget = null;
       state.cast.seekingInFlight = false;
+      state.cast.volDragging = false;
+      state.cast.volLockUntil = 0;
+      state.cast.volPendingVal = null;
+      state.cast.volLastSent = null;
       if (state.cast.pollTimer) {
         clearInterval(state.cast.pollTimer);
         state.cast.pollTimer = null;
@@ -4138,9 +4321,11 @@
       const pct = status.duration > 0 ? Math.min(100, Math.round((cur / status.duration) * 100)) : 0;
       miniProgressFill.style.width = pct + "%";
     }
-    if (typeof status.volume === "number" && !isNaN(status.volume)) {
+    const volLocked = state.cast.volDragging || Date.now() < (state.cast.volLockUntil || 0);
+    if (!volLocked && typeof status.volume === "number" && !isNaN(status.volume)) {
       dockVol.value = String(status.volume);
       syncSliderFill(dockVol);
+      updateDockVolIcon(status.volume);
     }
     dockResSelect.value = String(status.maxHeight || 0);
 
@@ -4196,7 +4381,7 @@
           state.cast.pollTimer = null;
         }
       } catch {}
-    }, 2800);
+    }, 2200);
   }
 
   // Verificar sesión de Cast activa y cantidad de TVs disponibles en la red
@@ -4220,9 +4405,16 @@
   $("player-cast-btn").onclick = () => {
     const p = state.player;
     if (!p.active || !p.contentId) return;
+    if (p.isLive && p.liveChannel) {
+      const ch = p.liveChannel;
+      const chList = p.liveChannels || [];
+      closePlayer({ history: "replace", restoreFocus: false });
+      return castLiveChannel(ch, chList);
+    }
     const payload = {
       contentId: p.contentId,
       seriesId: p.seriesId || "",
+      webToken: (p.resolved && p.resolved.token) || "",
       episodes: p.episodes || [],
       seasons: p.seasons || [],
       epIndex: p.epIndex,
@@ -4320,8 +4512,91 @@
     state.cast.seekingDrag = false;
     queueCastSeek(Number(dockSeek.value), false);
   });
-  dockVol.addEventListener("input", () => syncSliderFill(dockVol));
-  dockVol.addEventListener("change", () => sendCastControl("volume", Number(dockVol.value)));
+  function updateDockVolIcon(vol) {
+    if (!dockVolIcon) return;
+    const v = Number(vol) || 0;
+    dockVolIcon.textContent = v <= 0.001 ? "volume_off" : v < 0.5 ? "volume_down" : "volume_up";
+    if (dockMuteBtn) dockMuteBtn.title = v <= 0.001 ? "Activar sonido TV" : "Silenciar TV";
+  }
+
+  function postCastVolumeNow(val) {
+    const clamped = Math.round(Math.max(0, Math.min(1, Number(val) || 0)) * 100) / 100;
+    state.cast.volLastSent = clamped;
+    state.cast.volLastSentAt = Date.now();
+    state.cast.volLockUntil = Date.now() + 1800;
+    const seq = ++state.cast.volSeq;
+    fetch("/api/cast/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "volume", value: clamped }),
+    })
+      .then((r) => r.json())
+      .then((r) => {
+        if (seq !== state.cast.volSeq) return;
+        if (r && r.status && state.cast.status) {
+          state.cast.status.volume = clamped;
+        }
+      })
+      .catch(() => {});
+  }
+
+  function queueCastVolume(val, immediate) {
+    const clamped = Math.round(Math.max(0, Math.min(1, Number(val) || 0)) * 100) / 100;
+    if (clamped > 0.02) state.cast.preMuteVol = clamped;
+    state.cast.volLockUntil = Date.now() + 1800;
+    updateDockVolIcon(clamped);
+    const devType = state.cast.status && state.cast.status.device && state.cast.status.device.type;
+    // Roku usa teclas relativas ECP (VolumeUp/Down): enviar solo al soltar o silenciar para no saturar
+    if (devType === "roku") {
+      if (immediate) postCastVolumeNow(clamped);
+      return;
+    }
+    if (immediate) {
+      if (state.cast.volTimer) { clearTimeout(state.cast.volTimer); state.cast.volTimer = null; }
+      state.cast.volPendingVal = null;
+      if (state.cast.volLastSent !== clamped || Date.now() - state.cast.volLastSentAt > 250) {
+        postCastVolumeNow(clamped);
+      }
+      return;
+    }
+    const elapsed = Date.now() - (state.cast.volLastSentAt || 0);
+    if (elapsed >= 95 && !state.cast.volTimer) {
+      postCastVolumeNow(clamped);
+      return;
+    }
+    state.cast.volPendingVal = clamped;
+    if (!state.cast.volTimer) {
+      state.cast.volTimer = setTimeout(() => {
+        state.cast.volTimer = null;
+        const pending = state.cast.volPendingVal;
+        state.cast.volPendingVal = null;
+        if (pending != null) postCastVolumeNow(pending);
+      }, Math.max(20, 95 - elapsed));
+    }
+  }
+
+  dockVol.addEventListener("pointerdown", () => { state.cast.volDragging = true; });
+  dockVol.addEventListener("pointerup", () => { state.cast.volDragging = false; });
+  dockVol.addEventListener("pointercancel", () => { state.cast.volDragging = false; });
+  dockVol.addEventListener("input", () => {
+    state.cast.volDragging = true;
+    syncSliderFill(dockVol);
+    queueCastVolume(Number(dockVol.value), false);
+  });
+  dockVol.addEventListener("change", () => {
+    state.cast.volDragging = false;
+    syncSliderFill(dockVol);
+    queueCastVolume(Number(dockVol.value), true);
+  });
+  if (dockMuteBtn) {
+    dockMuteBtn.onclick = () => {
+      const cur = Number(dockVol.value) || 0;
+      const next = cur > 0.001 ? 0 : (state.cast.preMuteVol > 0.05 ? state.cast.preMuteVol : 0.6);
+      dockVol.value = String(next);
+      syncSliderFill(dockVol);
+      queueCastVolume(next, true);
+    };
+  }
   syncSliderFill(dockVol);
   syncSliderFill(dockSeek);
   dockResSelect.addEventListener("change", () => sendCastControl("quality", parseInt(dockResSelect.value, 10) || 0));
@@ -4351,6 +4626,8 @@
         showToast("Esta sección no tiene filtros disponibles");
         return;
       }
+      const toggleBtn = filterBarEl.querySelector(".filter-toggle-btn");
+      if (toggleBtn && !state.filtersOpen) toggleBtn.click();
       filterBarEl.scrollIntoView({ behavior: "smooth", block: "start" });
       filterBarEl.classList.remove("filter-pulse");
       void filterBarEl.offsetWidth;

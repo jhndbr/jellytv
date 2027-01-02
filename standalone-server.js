@@ -84,46 +84,16 @@ net.Server.prototype.listen = function () {
   return origListen.apply(this, args);
 };
 
-// 3. Parches en memoria para magis.js y proxy.js (estabilidad CDN, concurrencia, tolerancia DPI)
+// 3. Parche mínimo verificado para magis.js (proxy.js ya está desminificado y corregido en código)
 var origCompile = Module.prototype._compile;
 Module.prototype._compile = function (content, filename) {
   if (filename && filename.indexOf("magis.js") !== -1) {
-    content = content.replace(
-      /return\s+(\w+)\s*=\s*\1\.replace\(\/\^http:\\\/\\\/\/i\s*,\s*"https:\/\/"\)\s*,\s*\/\^https:\\\/\\\/\/\.test\(\1\)\?\1:"https:\/\/"\+\1/,
-      'return /^https?:\\/\\//i.test($1) ? $1 : "http://" + $1'
-    );
-  }
-  if (filename && filename.indexOf("proxy.js") !== -1) {
-    content = content
-      .replace(/http:\/\/127\.0\.0\.1:/g, "http://" + LAN_IP + ":")
-      .replace(/HOST\s*=\s*"127\.0\.0\.1"/g, 'HOST = "' + LAN_IP + '"')
-      .replace(/MAX_TOKENS\s*=\s*6/g, "MAX_TOKENS = 2000")
-      .replace(/maxSockets\s*:\s*4\b/g, "maxSockets: 48")
-      .replace(/Connection\s*:\s*"keep-alive"/g, 'Connection: "close"')
-      .replace(
-        /\/hls\/"\s*\+\s*(\w+)\s*\+\s*"\/"\s*\+\s*base64Url\(urlmod\.resolve\((\w+)\s*,\s*(\w+)\)\)/,
-        '/hls/" + $1 + "/" + base64Url(urlmod.resolve($2, $3)) + (/\\.ts(\\?|$)/i.test($3) ? ".ts" : /\\.m3u8(\\?|$)/i.test($3) ? ".m3u8" : "")'
-      )
-      .replace(
-        /\/\^\\\/hls\\\/\(\[a-f0-9\]\{24\}\)\\\/\(\[A-Za-z0-9_-\]\+\)\$\/\.exec\(/,
-        '/^\\/hls\\/([a-f0-9]{24})\\/([A-Za-z0-9_-]+?)(?:\\.(?:ts|m3u8))?$/.exec('
-      )
-      .replace(
-        /activeToken\s*!==\s*(\w+)\s*&&\s*\(killActiveStreams\(\)\s*,\s*\(?activeToken\s*=\s*\1\)?\);/,
-        "activeToken = $1;"
-      )
-      .replace(
-        /(\w+)\.url\s*=\s*\1\.url\.replace\(\/\^https:\\\/\\\/\/i\s*,\s*"http:\/\/"\)\s*,\s*\1\.resolvedIp\s*=\s*""/,
-        '$1.url = $1.url.replace(/^https:\\/\\//i, "http://"), $1._maskSni = false, $1.resolvedIp = ""'
-      )
-      .replace(
-        /"HEAD"===(\w+)\.method\)return (\w+)\.writeHead\((\w+)\.statusCode\|\|200,(\w+)\),\2\.end\(\),void \3\.resume\(\)/,
-        '"HEAD"===$1.method)return ($2.headersSent||$2.finished?void 0:($2.writeHead($3.statusCode||200,$4),$2.end())),void $3.resume()'
-      )
-      .replace(
-        /(\w+)\.writeHead\((\w+)\.statusCode\|\|200,(\w+)\),\2\.on\("error",function\(\)\{p\(\)\}\),\2\.pipe\(\1\)/,
-        'if($1.headersSent||$1.finished){try{$2.resume()}catch(err){}return}$1.writeHead($2.statusCode||200,$3),$2.on("error",function(){p()}),$2.pipe($1)'
-      );
+    var magisRe = /return\s+(\w+)\s*=\s*\1\.replace\(\/\^http:\\\/\\\/\/i\s*,\s*"https:\/\/"\)\s*,\s*\/\^https:\\\/\\\/\/\.test\(\1\)\?\1:"https:\/\/"\+\1/;
+    if (magisRe.test(content)) {
+      content = content.replace(magisRe, 'return /^https?:\\/\\//i.test($1) ? $1 : "http://" + $1');
+    } else {
+      console.warn("[jellytv] WARN: parche HTTP de magis.js no coincidió (posible cambio en magis.js)");
+    }
   }
   return origCompile.call(this, content, filename);
 };
@@ -145,10 +115,13 @@ var magis = require("./magis");
 var proxy = require("./proxy");
 var dnsx = require("./dnsx");
 var upstream = require("./upstream");
+var readAhead = require("./read-ahead");
 var streamEngine = require("./stream-engine");
 var castEngine = require("./cast-engine");
+var castSessionMod = require("./cast-session");
 var catalogEngine = require("./catalog-engine");
 
+if (proxy.setHost) proxy.setHost(LAN_IP);
 if (process.env.UPSTREAM_PROXY && upstream && upstream.configure) {
   upstream.configure(process.env.UPSTREAM_PROXY);
 }
@@ -219,8 +192,142 @@ function resolveVodDirect(payload, cb) {
   });
 }
 
+var AR_M3U_URL = process.env.AR_M3U_URL || "https://iptv-org.github.io/iptv/countries/ar.m3u";
+var arChannelsCache = { at: 0, list: [] };
+var arChannelMap = {};
+var AR_M3U_TTL = 30 * 60 * 1000;
+
+function arChannelPriority(name) {
+  var n = String(name || "").toLowerCase();
+  if (/\[not 24\/7\]|\[geo-blocked\]/.test(n)) return 999;
+  var patterns = [
+    /\btelefe\b/, /\bel\s*trece\b|\beltrece\b/, /\bam[eé]rica\s*tv\b/, /\bel\s*nueve\b/,
+    /\btv\s*p[uú]blica\b/, /\btn\b|\btodo\s*noticias\b/, /\bc5n\b/, /\ba24\b/,
+    /\bcr[oó]nica\b/, /\bcanal\s*26\b/, /\bla\s*naci[oó]n\b|\bln\+/, /\bespn\b/,
+    /\btyc\b/, /\bdsports\b/, /\bdeportv\b/, /\bencuentro\b/, /\bpakapaka\b/,
+    /\bciudad\b/, /\bbravo\s*tv\b/, /\bnet\s*tv\b/,
+  ];
+  for (var i = 0; i < patterns.length; i++) {
+    if (patterns[i].test(n)) return i + 1;
+  }
+  return 100;
+}
+
+function parseArM3u(raw) {
+  var lines = String(raw || "").split(/\r?\n/);
+  var list = [];
+  var seenUrl = {};
+  var pending = null;
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim();
+    if (!line) continue;
+    if (line.indexOf("#EXTINF:") === 0) {
+      var comma = line.lastIndexOf(",");
+      var name = comma >= 0 ? line.slice(comma + 1).trim() : "Canal AR";
+      var logoM = /tvg-logo="([^"]+)"/i.exec(line);
+      var refM = /http-referrer="([^"]+)"/i.exec(line);
+      var uaM = /http-user-agent="([^"]+)"/i.exec(line);
+      var headers = {};
+      if (refM && refM[1]) headers.Referer = refM[1];
+      if (uaM && uaM[1]) headers["User-Agent"] = uaM[1];
+      pending = {
+        name: name.replace(/\s*\[Not 24\/7\]\s*/ig, " ").trim(),
+        logo: (logoM && logoM[1]) || "",
+        uhd: /1080p|4k|fhd/i.test(name),
+        headers: headers,
+        prio: arChannelPriority(name),
+      };
+    } else if (line.charAt(0) === "#") {
+      continue;
+    } else if (pending && /^https?:\/\//i.test(line)) {
+      if (!seenUrl[line]) {
+        seenUrl[line] = true;
+        var code = "ar:" + crypto.createHash("sha1").update(line).digest("hex").slice(0, 12);
+        var entry = {
+          channelCode: code,
+          name: pending.name,
+          logo: pending.logo,
+          uhd: pending.uhd,
+          now: "En vivo · AR",
+          url: line,
+          headers: pending.headers,
+          prio: pending.prio,
+        };
+        list.push(entry);
+        arChannelMap[code] = entry;
+      }
+      pending = null;
+    }
+  }
+  list.sort(function (a, b) {
+    if (a.prio !== b.prio) return a.prio - b.prio;
+    return a.name.localeCompare(b.name, "es");
+  });
+  return list.map(function (c, idx) {
+    return {
+      channelCode: c.channelCode,
+      index: idx + 1,
+      name: c.name,
+      logo: c.logo,
+      uhd: c.uhd,
+      now: c.now,
+    };
+  });
+}
+
+function fetchArgentinaChannels(force, cb) {
+  if (!force && arChannelsCache.list.length && Date.now() - arChannelsCache.at < AR_M3U_TTL) {
+    return cb(null, arChannelsCache.list);
+  }
+  var parsed = urlmod.parse(AR_M3U_URL);
+  var mod = parsed.protocol === "http:" ? http : https;
+  var req = mod.get(AR_M3U_URL, {
+    timeout: 10000,
+    headers: { "User-Agent": "Mozilla/5.0", Accept: "*/*" },
+  }, function (res) {
+    if (res.statusCode !== 200) {
+      res.resume();
+      return cb(new Error("Lista Argentina HTTP " + res.statusCode));
+    }
+    var chunks = [];
+    res.on("data", function (c) { chunks.push(c); });
+    res.on("end", function () {
+      var list = parseArM3u(Buffer.concat(chunks).toString("utf8"));
+      arChannelsCache = { at: Date.now(), list: list };
+      cb(null, list);
+    });
+  });
+  req.on("timeout", function () { try { req.destroy(); } catch (e) {} cb(new Error("Timeout cargando TV Argentina")); });
+  req.on("error", cb);
+}
+
 function resolveLiveChannelDirect(channelCode, force, cb) {
   if (typeof force === "function") { cb = force; force = false; }
+  if (String(channelCode || "").indexOf("ar:") === 0) {
+    var finishAr = function (ch) {
+      if (!ch || !ch.url) return cb(new Error("Canal argentino no encontrado"));
+      proxy.start(function (pErr) {
+        if (pErr) return cb(pErr);
+        var token = proxy.add(ch.url, ch.headers || {}, 0, "", [], true, false);
+        var proxyPath = proxy.baseUrl() + "/media/" + token + "/stream.m3u8";
+        var localProxyPath = String(proxyPath).replace("http://" + LAN_IP + ":", "http://127.0.0.1:");
+        cb(null, {
+          channelCode: channelCode,
+          name: ch.name || channelCode,
+          url: ch.url,
+          proxyPath: proxyPath,
+          localProxyPath: localProxyPath,
+          mime: "application/x-mpegurl",
+          isLive: true,
+        });
+      });
+    };
+    if (arChannelMap[channelCode]) return finishAr(arChannelMap[channelCode]);
+    return fetchArgentinaChannels(true, function (err) {
+      if (err) return cb(err);
+      finishAr(arChannelMap[channelCode]);
+    });
+  }
   magis.resolveLive(channelCode, function (err, a) {
     if (err || !a || !a.url) {
       return cb(err || new Error("No se pudo resolver el canal en vivo"));
@@ -550,14 +657,41 @@ function parseDurationSec(dur) {
 // ============================================================================
 var webStreamCache = {};
 var WEB_STREAM_TTL = 45 * 60 * 1000;
+var resolvedEntryCache = {};
+var RESOLVED_ENTRY_TTL = 8 * 60 * 1000;
 var dlnaStreams = {};
 var DLNA_STREAM_TTL = 45 * 60 * 1000;
-var activeCast = null;
-var castOpSeq = 0;
-var lastCastStopAt = 0;
-var lastStoppedDeviceId = "";
 
-function buildResolvedStreamEntry(data, cb) {
+function resolveCacheKey(contentId, seriesId, trackIndex) {
+  return String(contentId || "") + "|" + String(seriesId || "") + "|" + (trackIndex !== undefined && trackIndex !== "" && !isNaN(trackIndex) ? String(trackIndex) : "");
+}
+
+function getCachedResolvedEntry(key) {
+  var c = resolvedEntryCache[key];
+  if (c && Date.now() - c.at < RESOLVED_ENTRY_TTL) return c;
+  if (c) delete resolvedEntryCache[key];
+  return null;
+}
+
+function setCachedResolvedEntry(key, entry, meta) {
+  resolvedEntryCache[key] = { at: Date.now(), entry: entry, meta: meta || {} };
+  var keys = Object.keys(resolvedEntryCache);
+  if (keys.length > 40) {
+    keys.sort(function (a, b) { return resolvedEntryCache[a].at - resolvedEntryCache[b].at; });
+    delete resolvedEntryCache[keys[0]];
+  }
+}
+
+function inferHeightFromQuality(qualityText) {
+  var q = String(qualityText || "").toLowerCase();
+  if (/2160|4k|uhd/.test(q)) return 2160;
+  if (/1080|fhd/.test(q)) return 1080;
+  if (/720|\bhd\b/.test(q)) return 720;
+  if (/480|\bsd\b/.test(q)) return 480;
+  return 0;
+}
+
+function buildResolvedStreamEntry(data, cb, cacheKey) {
   var codec = String(data.codec || (data.selectedTrack && data.selectedTrack.codec) || "");
   var mime = String(data.mime || "");
   var isHevcHint = /hevc|h\.?265|hvc1/i.test(codec + " " + mime);
@@ -573,540 +707,50 @@ function buildResolvedStreamEntry(data, cb) {
     };
   });
 
-  // Inspección rápida con ffprobe para conocer códec real, 10-bit, altura, duración y pistas reales
+  // Inspección confiable con ffprobe (con reintento profundo + metadatos de respaldo del portal)
   streamEngine.probeStream(localProxy, function (_, probe) {
     var audioTracks = probe && probe.audioTracks && probe.audioTracks.length ? probe.audioTracks : fallbackAudios;
+    var probedHeight = (probe && probe.height) || 0;
+    var fallbackHeight = inferHeightFromQuality(data.quality || (data.selectedTrack && data.selectedTrack.quality));
+    var detectedCodec = (probe && probe.videoCodec) || (isHevcHint ? "hevc" : (codec ? codec.toLowerCase() : ""));
     var entry = {
       at: Date.now(),
       proxyPath: localProxy,
       url: data.url,
-      codec: (probe && probe.videoCodec ? probe.videoCodec.toUpperCase() : codec) || "H264",
-      videoCodec: (probe && probe.videoCodec) || "",
+      codec: (detectedCodec ? detectedCodec.toUpperCase() : codec) || "H264",
+      videoCodec: detectedCodec,
       is10Bit: !!(probe && probe.is10Bit),
+      isHdr: !!(probe && probe.isHdr),
       width: (probe && probe.width) || 0,
-      height: (probe && probe.height) || 0,
+      height: probedHeight || fallbackHeight,
+      probeOk: probedHeight > 0,
       mime: mime,
-      isHevc: (probe && probe.videoCodec ? probe.videoCodec !== "h264" : isHevcHint),
+      isHevc: detectedCodec ? (detectedCodec === "hevc" || detectedCodec === "h265") : isHevcHint,
       duration: (probe && probe.duration > 0 ? probe.duration : Number(data.duration) || 0),
       audioTracks: audioTracks,
       subtitles: subs,
     };
     cb(entry);
-  });
+  }, { cacheKey: cacheKey });
 }
 
-function teardownActiveCast(sendStopToTv, cb) {
-  cb = typeof cb === "function" ? cb : function () {};
-  streamEngine.killActiveDlnaFf();
-  streamEngine.stopOwnerHls("cast");
-  if (!activeCast) return cb();
-  var prev = activeCast;
-  activeCast = null;
-  if (prev.nextTimer) { clearTimeout(prev.nextTimer); prev.nextTimer = null; }
-  if (prev.client) {
-    if (sendStopToTv) {
-      lastCastStopAt = Date.now();
-      lastStoppedDeviceId = (prev.device && prev.device.id) || "";
-      var done = false;
-      var finish = function () {
-        if (done) return;
-        done = true;
-        try { prev.client.destroy(); } catch (e) {}
-        cb();
-      };
-      var guard = setTimeout(finish, 1100);
-      try {
-        prev.client.stop(function () {
-          clearTimeout(guard);
-          finish();
-        });
-      } catch (e) {
-        clearTimeout(guard);
-        finish();
-      }
-      return;
-    } else {
-      try { prev.client.destroy(); } catch (e) {}
-    }
-  }
-  cb();
-}
-
-function getNextSeasonObj(cast) {
-  if (!cast || !Array.isArray(cast.seasons) || cast.seasons.length < 2) return null;
-  var curIdx = cast.seasons.findIndex(function (s) { return s && s.id === cast.seriesId; });
-  if (curIdx >= 0 && curIdx < cast.seasons.length - 1) return cast.seasons[curIdx + 1];
-  return null;
-}
-
-function hasNextCastEpisode(cast) {
-  if (!cast || !cast.seriesId) return false;
-  var eps = cast.episodes || [];
-  if (cast.epIndex >= 0 && cast.epIndex < eps.length - 1) return true;
-  if (cast.epIndex >= 0 && cast.epIndex === eps.length - 1 && getNextSeasonObj(cast)) return true;
-  return false;
-}
-
-function hasPrevCastEpisode(cast) {
-  return !!(cast && cast.seriesId && Array.isArray(cast.episodes) && cast.epIndex > 0);
-}
-
-function getNextEpisodePreview(cast) {
-  if (!cast || !cast.seriesId) return "";
-  var eps = cast.episodes || [];
-  if (cast.epIndex >= 0 && cast.epIndex < eps.length - 1) {
-    var nxt = eps[cast.epIndex + 1];
-    var num = nxt.number || (cast.epIndex + 2);
-    var nm = String(nxt.title || ("Episodio " + num)).replace(/^.*_[0-9]+$/, "Episodio " + num);
-    return "Ep " + num + (nm && nm !== "Episodio " + num ? " · " + nm : "");
-  }
-  var nextSeason = getNextSeasonObj(cast);
-  if (nextSeason) return "Temporada " + (nextSeason.number || "siguiente") + " · Ep 1";
-  return "";
-}
-
-function hydrateCastEpisodeQueue(cast) {
-  if (!cast || !cast.seriesId) return;
-  var sid = cast.seriesId;
-  var cid = cast.contentId;
-  callVod("detail", { contentId: sid }, function (err, det) {
-    if (err || !det || !activeCast || activeCast.seriesId !== sid) return;
-    var eps = Array.isArray(det.episodes) ? det.episodes : [];
-    var rawSeasons = Array.isArray(det.seasons) ? det.seasons : [];
-    var seen = {};
-    var seasons = rawSeasons.filter(function (s) {
-      if (!s || !s.id || seen[s.id]) return false;
-      seen[s.id] = true;
-      return true;
-    });
-    if (eps.length && (!activeCast.episodes || !activeCast.episodes.length)) {
-      activeCast.episodes = eps.map(function (e, i) {
-        return { id: e.id, number: e.number || (i + 1), title: e.title || ("Episodio " + (e.number || (i + 1))), duration: e.duration || "" };
-      });
-    }
-    if (seasons.length) activeCast.seasons = seasons;
-    var foundIdx = (activeCast.episodes || []).findIndex(function (e) { return e.id === cid; });
-    if (foundIdx >= 0) activeCast.epIndex = foundIdx;
-  });
-}
-
-function getCastStatusSnapshot() {
-  if (!activeCast) return { active: false };
-  var isLive = !!activeCast.isLive;
-  var realPos = isLive ? 0 : Math.max(0, Math.floor((activeCast.seekOffset || 0) + (activeCast.currentTime || 0)));
-  var channels = activeCast.channels || [];
-  var chIdx = typeof activeCast.channelIndex === "number" ? activeCast.channelIndex : -1;
-  var hasNextCh = isLive && channels.length > 1 && chIdx >= 0;
-  var hasPrevCh = isLive && channels.length > 1 && chIdx >= 0;
-  var nextChName = hasNextCh ? (channels[(chIdx + 1) % channels.length].name || "") : "";
-  return {
-    active: true,
-    isLive: isLive,
-    device: activeCast.device,
-    contentId: activeCast.contentId,
-    seriesId: activeCast.seriesId,
-    channelCode: activeCast.channelCode || "",
-    title: activeCast.title,
-    subtitle: activeCast.subtitle,
-    poster: activeCast.poster,
-    playerState: activeCast.playerState || "BUFFERING",
-    currentTime: realPos,
-    duration: isLive ? 0 : (activeCast.duration || 0),
-    volume: activeCast.volume,
-    audioIndex: activeCast.audioIndex,
-    audioTracks: isLive ? [] : (activeCast.audioTracks || []),
-    subtitles: isLive ? [] : (activeCast.subtitles || []),
-    subIndex: isLive ? -1 : activeCast.subIndex,
-    maxHeight: activeCast.maxHeight || 0,
-    modeLabel: activeCast.modeLabel || "",
-    profileLabel: (activeCast.device && activeCast.device.profileLabel) || "",
-    error: activeCast.error || "",
-    isSeries: !isLive && !!activeCast.seriesId,
-    epIndex: activeCast.epIndex,
-    totalEpisodes: (activeCast.episodes || []).length,
-    hasNextEpisode: isLive ? hasNextCh : hasNextCastEpisode(activeCast),
-    hasPrevEpisode: isLive ? hasPrevCh : hasPrevCastEpisode(activeCast),
-    nextEpisodeTitle: isLive ? nextChName : getNextEpisodePreview(activeCast),
-    hasNextChannel: hasNextCh,
-    hasPrevChannel: hasPrevCh,
-    channelIndex: chIdx,
-    totalChannels: channels.length,
-    autoNextEnabled: !isLive && !!activeCast.autoNextEnabled,
-    upNextStatus: activeCast.upNextStatus || "",
-  };
-}
-
-function launchCastMediaOnCurrentSession(startSec, audioIdx, subIdx, cb, forceTranscode) {
-  var cast = activeCast;
-  if (!cast || !cast.streamEntry) return cb(new Error("Sin sesión de Cast activa"));
-  streamEngine.stopOwnerHls("cast");
-  if (cast.nextTimer) { clearTimeout(cast.nextTimer); cast.nextTimer = null; }
-
-  var offset = Math.max(0, Math.floor(Number(startSec) || 0));
-  var aIdx = Math.max(0, parseInt(audioIdx, 10) || 0);
-  var sIdx = subIdx !== undefined && subIdx !== null ? parseInt(subIdx, 10) : cast.subIndex;
-  var sessionNonce = crypto.randomBytes(6).toString("hex");
-
-  cast.sessionNonce = sessionNonce;
-  cast.loadingMedia = true;
-  cast.ffEndedCleanly = false;
-  cast.hlsId = "";
-  cast.seekOffset = offset;
-  cast.currentTime = 0;
-  cast.audioIndex = aIdx;
-  cast.subIndex = isNaN(sIdx) ? -1 : sIdx;
-  cast.playerState = "BUFFERING";
-  cast.error = "";
-
-  var isStillValid = function () {
-    return activeCast === cast && cast.sessionNonce === sessionNonce;
-  };
-
-  var baseLan = "http://" + LAN_IP + ":" + WEB_PORT;
-  var selSub = cast.subIndex >= 0 && cast.subtitles && cast.subtitles[cast.subIndex]
-    ? cast.subtitles[cast.subIndex]
-    : null;
-  var srtUrl = selSub ? (baseLan + selSub.url.replace(/^\/sub\?/, "/sub-srt?") + "&offset=" + offset) : "";
-
-  // 1) Samsung Smart TV / DLNA -> MPEG-TS con metadatos DIDL-Lite completos (duración + poster + SRT)
-  if (cast.device && cast.device.type === "dlna") {
-    streamEngine.killActiveDlnaFf();
-    var dlnaToken = crypto.randomBytes(8).toString("hex");
-    dlnaStreams[dlnaToken] = Object.assign({}, cast.streamEntry, {
-      at: Date.now(),
-      sessionNonce: sessionNonce,
-      start: offset,
-      audio: aIdx,
-      maxHeight: cast.maxHeight || 0,
-      deviceProfile: cast.device,
-      forceTranscode: !!forceTranscode,
-      subtitleUrl: srtUrl,
-    });
-    cast.modeLabel = !forceTranscode && streamEngine.canDirectCopy(cast.streamEntry, cast.maxHeight, cast.device)
-      ? "Direct Copy"
-      : (streamEngine.HAS_VAAPI ? "VA-API H.264" : "CPU H.264");
-    var dlnaUrl = baseLan + "/dlna-stream/" + dlnaToken + ".ts";
-    return cast.client.play({
-      url: dlnaUrl,
-      contentType: "video/mpeg",
-      title: cast.title + (cast.subtitle ? " · " + cast.subtitle : ""),
-      subtitle: cast.subtitle,
-      poster: cast.poster,
-      duration: Math.max(0, (cast.duration || 0) - offset),
-      subtitleUrl: srtUrl,
-    }, function (playErr) {
-      if (!isStillValid()) return cb(new Error("Sesión cancelada"));
-      cast.loadingMedia = false;
-      if (playErr) {
-        cast.error = playErr.message;
-        return cb(playErr);
-      }
-      cast.playerState = "PLAYING";
-      cb(null, getCastStatusSnapshot());
-    });
-  }
-
-  // 2) Google TV / Chromecast y Roku -> HLS unificado con perfil por dispositivo y fallback automático
-  streamEngine.startHlsSession(cast.streamEntry, {
-    ownerKey: "cast",
-    start: offset,
-    audio: aIdx,
-    maxHeight: cast.maxHeight || 0,
-    deviceProfile: cast.device,
-    forceTranscode: !!forceTranscode,
-    onEndedCleanly: function () {
-      if (isStillValid()) {
-        cast.ffEndedCleanly = true;
-      }
-    },
-  }, function (hlsErr, sess) {
-    if (!isStillValid()) {
-      if (sess && sess.hlsId) streamEngine.stopHlsSession(sess.hlsId);
-      return cb(new Error("Sesión cancelada"));
-    }
-    if (hlsErr) {
-      cast.loadingMedia = false;
-      cast.error = hlsErr.message;
-      return cb(hlsErr);
-    }
-    cast.hlsId = sess.hlsId;
-    cast.modeLabel = sess.modeLabel;
-
-    var hlsUrl = baseLan + "/hls/" + sess.hlsId + "/index.m3u8";
-    var absSubs = (cast.subtitles || []).map(function (s) {
-      return { lang: s.lang, label: s.label, url: baseLan + s.url + "&offset=" + offset };
-    });
-
-    cast.client.play({
-      url: hlsUrl,
-      contentType: "application/vnd.apple.mpegurl",
-      title: cast.title,
-      subtitle: cast.subtitle,
-      poster: cast.poster,
-      subtitles: absSubs,
-      subtitleUrl: srtUrl,
-      activeSubTrackId: cast.subIndex >= 0 ? cast.subIndex + 1 : 0,
-    }, function (playErr) {
-      if (!isStillValid()) {
-        streamEngine.stopHlsSession(sess.hlsId);
-        return cb(new Error("Sesión cancelada"));
-      }
-      // Fallback automático: si la TV rechazó Direct Copy (LOAD_FAILED), reintentar transcodificando
-      if (playErr && playErr.isLoadFailed && !forceTranscode && /^Direct Copy/i.test(cast.modeLabel || "")) {
-        console.log("[cast] TV rechazó Direct Copy (" + playErr.message + "), cambiando automáticamente a transcodificación...");
-        streamEngine.logPlaybackEvent({
-          kind: "cast-fallback",
-          device: (cast.device && cast.device.name) || "",
-          profile: (cast.device && cast.device.profileId) || "",
-          error: playErr.message,
-        });
-        return launchCastMediaOnCurrentSession(offset, aIdx, sIdx, cb, true);
-      }
-      cast.loadingMedia = false;
-      if (playErr) {
-        cast.error = playErr.message;
-        streamEngine.logPlaybackEvent({
-          kind: "cast-error",
-          device: (cast.device && cast.device.name) || "",
-          profile: (cast.device && cast.device.profileId) || "",
-          error: playErr.message,
-        });
-        return cb(playErr);
-      }
-      cast.playerState = "PLAYING";
-      cb(null, getCastStatusSnapshot());
-    });
-  });
-}
-
-function launchCastLiveOnCurrentSession(cb, forceTranscode) {
-  var cast = activeCast;
-  if (!cast || !cast.liveStream) return cb(new Error("Sin canal en vivo activo"));
-  streamEngine.stopOwnerHls("cast");
-  if (cast.nextTimer) { clearTimeout(cast.nextTimer); cast.nextTimer = null; }
-
-  var sessionNonce = crypto.randomBytes(6).toString("hex");
-  cast.sessionNonce = sessionNonce;
-  cast.loadingMedia = true;
-  cast.hlsId = "";
-  cast.playerState = "BUFFERING";
-  cast.error = "";
-
-  var isStillValid = function () {
-    return activeCast === cast && cast.sessionNonce === sessionNonce;
-  };
-  var baseLan = "http://" + LAN_IP + ":" + WEB_PORT;
-
-  // 1) Samsung DLNA -> MPEG-TS Live continuo
-  if (cast.device && cast.device.type === "dlna") {
-    streamEngine.killActiveDlnaFf();
-    var dlnaToken = crypto.randomBytes(8).toString("hex");
-    dlnaStreams[dlnaToken] = {
-      at: Date.now(),
-      sessionNonce: sessionNonce,
-      proxyPath: cast.liveStream.localProxyPath,
-      isLive: true,
-      maxHeight: cast.maxHeight || 0,
-      deviceProfile: cast.device,
-      forceTranscode: !!forceTranscode,
-    };
-    cast.modeLabel = forceTranscode ? (streamEngine.HAS_VAAPI ? "LIVE VA-API" : "LIVE CPU") : "LIVE Direct Copy";
-    var dlnaUrl = baseLan + "/dlna-stream/" + dlnaToken + ".ts";
-    return cast.client.play({
-      url: dlnaUrl,
-      contentType: "video/mpeg",
-      title: cast.title,
-      subtitle: "TV en Vivo",
-      poster: cast.poster,
-      isLive: true,
-    }, function (playErr) {
-      if (!isStillValid()) return cb(new Error("Sesión cancelada"));
-      cast.loadingMedia = false;
-      if (playErr) {
-        cast.error = playErr.message;
-        return cb(playErr);
-      }
-      cast.playerState = "PLAYING";
-      cb(null, getCastStatusSnapshot());
-    });
-  }
-
-  // 2) Google TV / Android TV / Chromecast y Roku -> HLS Live con ventana deslizante
-  streamEngine.startLiveHlsSession(cast.liveStream.localProxyPath, {
-    ownerKey: "cast",
-    maxHeight: cast.maxHeight || 0,
-    deviceProfile: cast.device,
-    forceTranscode: !!forceTranscode,
-  }, function (hlsErr, sess) {
-    if (!isStillValid()) {
-      if (sess && sess.hlsId) streamEngine.stopHlsSession(sess.hlsId);
-      return cb(new Error("Sesión cancelada"));
-    }
-    if (hlsErr) {
-      cast.loadingMedia = false;
-      cast.error = hlsErr.message;
-      return cb(hlsErr);
-    }
-    cast.hlsId = sess.hlsId;
-    cast.modeLabel = sess.modeLabel;
-    var hlsUrl = baseLan + "/hls/" + sess.hlsId + "/index.m3u8";
-    cast.client.play({
-      url: hlsUrl,
-      contentType: "application/vnd.apple.mpegurl",
-      title: cast.title,
-      subtitle: "TV en Vivo",
-      poster: cast.poster,
-      isLive: true,
-    }, function (playErr) {
-      if (!isStillValid()) {
-        streamEngine.stopHlsSession(sess.hlsId);
-        return cb(new Error("Sesión cancelada"));
-      }
-      if (playErr && playErr.isLoadFailed && !forceTranscode && /^LIVE Direct Copy/i.test(cast.modeLabel || "")) {
-        console.log("[cast-live] TV rechazó LIVE Direct Copy, cambiando a transcodificación...");
-        return launchCastLiveOnCurrentSession(cb, true);
-      }
-      cast.loadingMedia = false;
-      if (playErr) {
-        cast.error = playErr.message;
-        return cb(playErr);
-      }
-      cast.playerState = "PLAYING";
-      cb(null, getCastStatusSnapshot());
-    });
-  });
-}
-
-function switchCastLiveChannel(delta, cb) {
-  cb = cb || function () {};
-  if (!activeCast || !activeCast.isLive) return cb(new Error("No hay canal en vivo activo en TV"));
-  var cast = activeCast;
-  var channels = cast.channels || [];
-  if (channels.length < 2) return cb(new Error("No hay otros canales en la lista"));
-  var nextIdx = (cast.channelIndex + delta + channels.length) % channels.length;
-  var ch = channels[nextIdx];
-  if (!ch || !ch.channelCode) return cb(new Error("Canal inválido"));
-
-  cast.upNextStatus = "Sintonizando " + (ch.name || ch.channelCode) + "...";
-  cast.playerState = "BUFFERING";
-  resolveLiveChannelDirect(ch.channelCode, false, function (rErr, liveStream) {
-    if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
-    if (rErr || !liveStream) {
-      cast.upNextStatus = "";
-      cast.error = (rErr && rErr.message) || "No se pudo sintonizar el canal";
-      return cb(new Error(cast.error));
-    }
-    cast.channelIndex = nextIdx;
-    cast.channelCode = ch.channelCode;
-    cast.contentId = "live:" + ch.channelCode;
-    cast.title = ch.name || liveStream.name || ch.channelCode;
-    cast.subtitle = "TV en Vivo";
-    cast.poster = ch.logo || "";
-    cast.liveStream = liveStream;
-    cast.upNextStatus = "";
-    launchCastLiveOnCurrentSession(cb);
-  });
-}
-
-function advanceCastEpisode(delta, isAuto, cb) {
-  cb = cb || function () {};
-  if (!activeCast || !activeCast.seriesId) return cb(new Error("No hay serie activa en TV"));
-  if (activeCast.advancingNext) return cb(null, getCastStatusSnapshot());
-
-  var cast = activeCast;
-  var eps = cast.episodes || [];
-  var targetIdx = cast.epIndex + delta;
-
-  function launchResolvedEp(targetSeriesId, targetEpisodes, epIdx, showTitleOverride) {
-    var ep = targetEpisodes[epIdx];
-    if (!ep || !ep.id) {
-      cast.advancingNext = false;
-      cast.upNextStatus = "";
-      return cb(new Error("No hay más episodios disponibles"));
-    }
-    var epNum = ep.number || (epIdx + 1);
-    var cleanName = String(ep.title || ("Episodio " + epNum)).replace(/^.*_[0-9]+$/, "Episodio " + epNum);
-    var epSubLabel = "Episodio " + epNum + (cleanName !== "Episodio " + epNum ? " · " + cleanName : "");
-
-    var prevAudioCode = cast.audioTracks && cast.audioTracks[cast.audioIndex] ? cast.audioTracks[cast.audioIndex].code : "";
-    var prevSubLang = cast.subIndex >= 0 && cast.subtitles && cast.subtitles[cast.subIndex] ? cast.subtitles[cast.subIndex].lang : "";
-
-    console.log("[cast-autonext] " + (isAuto ? "Auto-avanzando" : "Cambiando") + " a " + cast.title + " - " + epSubLabel);
-    cast.upNextStatus = "Cargando " + epSubLabel + "...";
-    cast.playerState = "BUFFERING";
-
-    callVodRaw("resolve", { contentId: ep.id, seriesContentId: targetSeriesId }, function (rErr, data) {
-      if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
-      if (rErr || !data || !data.returnValue || !data.proxyPath) {
-        cast.advancingNext = false;
-        cast.upNextStatus = "";
-        cast.error = (rErr && rErr.message) || "Error cargando siguiente episodio";
-        return cb(new Error(cast.error));
-      }
-
-      buildResolvedStreamEntry(data, function (entry) {
-        if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
-        var nextAudioIdx = streamEngine.pickPreferredAudio(entry.audioTracks, prevAudioCode);
-        var nextSubIdx = prevSubLang ? streamEngine.pickMatchingSubtitle(entry.subtitles, prevSubLang) : -1;
-
-        cast.seriesId = targetSeriesId;
-        cast.episodes = targetEpisodes;
-        cast.epIndex = epIdx;
-        cast.contentId = ep.id;
-        if (showTitleOverride) cast.title = showTitleOverride;
-        cast.subtitle = epSubLabel;
-        cast.duration = entry.duration || parseDurationSec(ep.duration) || 0;
-        cast.streamEntry = entry;
-        cast.audioTracks = entry.audioTracks;
-        cast.subtitles = entry.subtitles;
-        cast.ffEndedCleanly = false;
-        cast.upNextStatus = "";
-
-        updateServerProgress(targetSeriesId, {
-          item: { id: targetSeriesId, title: cast.title, poster: cast.poster || "", kind: "serie", type: "teleplay" },
-          position: 1,
-          duration: cast.duration || 0,
-          epId: ep.id,
-          epLabel: "Ep " + epNum,
-        });
-
-        launchCastMediaOnCurrentSession(0, nextAudioIdx, nextSubIdx, function (lErr, snap) {
-          cast.advancingNext = false;
-          if (lErr) return cb(lErr);
-          cb(null, snap);
-        });
-      });
-    });
-  }
-
-  cast.advancingNext = true;
-  if (targetIdx >= 0 && targetIdx < eps.length) {
-    return launchResolvedEp(cast.seriesId, eps, targetIdx);
-  }
-
-  if (delta > 0 && targetIdx >= eps.length) {
-    var nextSeason = getNextSeasonObj(cast);
-    if (nextSeason && nextSeason.id) {
-      cast.upNextStatus = "Cargando siguiente temporada...";
-      return callVod("detail", { contentId: nextSeason.id }, function (sErr, sDet) {
-        if (!activeCast || activeCast !== cast) return cb(new Error("Sesión cancelada"));
-        var sEps = !sErr && sDet && Array.isArray(sDet.episodes) ? sDet.episodes : [];
-        if (!sEps.length) {
-          cast.advancingNext = false;
-          cast.upNextStatus = "";
-          return cb(new Error("No hay episodios en la siguiente temporada"));
-        }
-        var mapped = sEps.map(function (e, i) {
-          return { id: e.id, number: e.number || (i + 1), title: e.title || ("Episodio " + (e.number || (i + 1))), duration: e.duration || "" };
-        });
-        launchResolvedEp(nextSeason.id, mapped, 0, (sDet.item && sDet.item.title) || cast.title);
-      });
-    }
-  }
-
-  cast.advancingNext = false;
-  cb(new Error("No hay otro episodio disponible"));
-}
+var castSession = castSessionMod.createCastSessionManager({
+  castEngine: castEngine,
+  streamEngine: streamEngine,
+  readAhead: readAhead,
+  callVod: callVod,
+  callVodRaw: callVodRaw,
+  resolveLiveChannelDirect: resolveLiveChannelDirect,
+  buildResolvedStreamEntry: buildResolvedStreamEntry,
+  updateServerProgress: updateServerProgress,
+  parseDurationSec: parseDurationSec,
+  webStreamCache: webStreamCache,
+  dlnaStreams: dlnaStreams,
+  getCachedResolvedEntry: getCachedResolvedEntry,
+  setCachedResolvedEntry: setCachedResolvedEntry,
+  resolveCacheKey: resolveCacheKey,
+  getBaseLanUrl: function () { return "http://" + LAN_IP + ":" + WEB_PORT; },
+});
 
 // ============================================================================
 // MANTENIMIENTO PERIÓDICO (Cachés + sesiones inactivas + auto-discovery TVs)
@@ -1115,6 +759,9 @@ function pruneAll() {
   var now = Date.now();
   Object.keys(webStreamCache).forEach(function (k) {
     if (now - webStreamCache[k].at > WEB_STREAM_TTL) delete webStreamCache[k];
+  });
+  Object.keys(resolvedEntryCache).forEach(function (k) {
+    if (now - resolvedEntryCache[k].at > RESOLVED_ENTRY_TTL) delete resolvedEntryCache[k];
   });
   Object.keys(dlnaStreams).forEach(function (k) {
     if (now - dlnaStreams[k].at > DLNA_STREAM_TTL) delete dlnaStreams[k];
@@ -1161,6 +808,7 @@ var webServer = http.createServer(function (req, res) {
   // Health & diagnósticos
   if (pathname === "/health") {
     var sess = magis.session || {};
+    var curCast = castSession.getActive();
     return sendJson(res, 200, {
       ok: true,
       version: pkg.version,
@@ -1168,14 +816,14 @@ var webServer = http.createServer(function (req, res) {
       vaapi: streamEngine.HAS_VAAPI,
       ffprobe: streamEngine.HAS_FFPROBE,
       lanIp: LAN_IP,
-      activeCast: activeCast ? {
-        device: activeCast.device.name,
-        type: activeCast.device.type,
-        profile: activeCast.device.profileId || "",
-        isLive: !!activeCast.isLive,
-        title: activeCast.title,
-        state: activeCast.playerState,
-        mode: activeCast.modeLabel || "",
+      activeCast: curCast ? {
+        device: curCast.device.name,
+        type: curCast.device.type,
+        profile: curCast.device.profileId || "",
+        isLive: !!curCast.isLive,
+        title: curCast.title,
+        state: curCast.playerState,
+        mode: curCast.modeLabel || "",
       } : null,
       streams: streamEngine.getStats(),
       recentPlaybackLogs: streamEngine.getPlaybackLogs().slice(0, 10),
@@ -1294,9 +942,11 @@ var webServer = http.createServer(function (req, res) {
           errorText: (err && err.message) || "No se pudo resolver el stream",
         });
       }
+      var rKey = resolveCacheKey(contentId, seriesId, trackIndex);
       buildResolvedStreamEntry(data, function (entry) {
         var token = crypto.randomBytes(10).toString("hex");
         webStreamCache[token] = entry;
+        setCachedResolvedEntry(rKey, entry, { name: data.name || "" });
         var defaultAudio = streamEngine.pickPreferredAudio(entry.audioTracks);
         var resPresets = [{ label: "Auto / Original", value: 0 }];
         if (!entry.height || entry.height > 1080) resPresets.push({ label: "1080p HD", value: 1080 });
@@ -1364,8 +1014,8 @@ var webServer = http.createServer(function (req, res) {
     return sendJson(res, 200, { ok: true });
   }
 
-  // Servir HLS unificado (Web hls.js + Google TV + Roku) con Content-Length, Range y HEAD
-  var hlsMatch = /^\/(?:hls|hls-cast)\/([0-9a-f]+)\/([A-Za-z0-9_-]+\.(?:m3u8|ts))$/.exec(pathname);
+  // Servir HLS unificado (Web hls.js + Google TV + Roku, TS y fMP4) con Content-Length, Range y HEAD
+  var hlsMatch = /^\/(?:hls|hls-cast)\/([0-9a-f]+)\/([A-Za-z0-9_-]+\.(?:m3u8|ts|m4s|mp4))$/.exec(pathname);
   if (hlsMatch) {
     return streamEngine.serveHlsFile(hlsMatch[1], hlsMatch[2], req, res);
   }
@@ -1436,12 +1086,8 @@ var webServer = http.createServer(function (req, res) {
       return res.end("DLNA stream expired");
     }
     var dlnaCbs = {
-      onMode: function (modeLabel) {
-        if (activeCast && activeCast.sessionNonce === dEntry.sessionNonce) activeCast.modeLabel = modeLabel;
-      },
-      onEndedCleanly: function () {
-        if (activeCast && activeCast.sessionNonce === dEntry.sessionNonce) activeCast.ffEndedCleanly = true;
-      },
+      onMode: function (modeLabel) { castSession.onDlnaMode(dEntry.sessionNonce, modeLabel); },
+      onEndedCleanly: function () { castSession.onDlnaEnded(dEntry.sessionNonce); },
     };
     if (dEntry.isLive) {
       return streamEngine.streamDlnaLiveTs(dEntry, req, res, dlnaCbs);
@@ -1494,22 +1140,75 @@ var webServer = http.createServer(function (req, res) {
       function (cb) { magis.getLiveCategories(cb); },
       function (err, list) {
         if (err) return sendJson(res, 502, { ok: false, error: err.message });
-        liveCatCache = { at: Date.now(), list: Array.isArray(list) ? list : [] };
+        var cleaned = (Array.isArray(list) ? list : []).map(function (c) {
+          var rawName = String((c && c.name) || "").trim();
+          var niceName = /^channellist$/i.test(rawName) ? "Todos" : rawName;
+          return Object.assign({}, c, { name: niceName || "General" });
+        });
+        // Agregar categoría "Argentina" (canales públicos AR + ESPN AR vía iptv-org) si no viene en Magis
+        if (!cleaned.some(function (c) { return /^argentina$/i.test(c.name); })) {
+          var insertAt = Math.min(2, cleaned.length);
+          cleaned.splice(insertAt, 0, { id: "ar_public", name: "Argentina", code: "ar_public" });
+        }
+        liveCatCache = { at: Date.now(), list: cleaned };
         sendJson(res, 200, { ok: true, categories: liveCatCache.list }, req);
       }
     );
   }
 
   if (pathname === "/api/live/channels" && req.method === "GET") {
-    var colId = (u.query && u.query.columnId) || 76182;
-    var lPage = Math.max(1, parseInt((u.query && u.query.page) || "1", 10) || 1);
-    var lSize = Math.max(1, Math.min(250, parseInt((u.query && u.query.pageSize) || "120", 10) || 120));
+    var colId = String((u.query && u.query.columnId) || "76182");
     var lForce = u.query && u.query.refresh === "1";
-    var lcKey = colId + ":" + lPage + ":" + lSize;
+
+    if (colId === "ar_public") {
+      return fetchArgentinaChannels(lForce, function (err, arList) {
+        if (err) return sendJson(res, 502, { ok: false, error: err.message });
+        sendJson(res, 200, { ok: true, channels: arList, hasMore: false }, req);
+      });
+    }
+
+    var wantAll = u.query && u.query.all === "1";
+    var lPage = Math.max(1, parseInt((u.query && u.query.page) || "1", 10) || 1);
+    var lSize = Math.max(1, Math.min(250, parseInt((u.query && u.query.pageSize) || (wantAll ? "250" : "120"), 10) || 120));
+    var lcKey = colId + ":" + (wantAll ? "all" : (lPage + ":" + lSize));
     var cachedCh = liveChanCache[lcKey];
     if (!lForce && cachedCh && Date.now() - cachedCh.at < LIVE_CHAN_TTL) {
       return sendJson(res, 200, { ok: true, channels: cachedCh.channels, hasMore: cachedCh.hasMore }, req);
     }
+
+    if (wantAll) {
+      var collected = [];
+      var seenCode = {};
+      var pageNum = 1;
+      var fetchNextPage = function () {
+        runWithLiveAuthRetry(
+          function (cb) { magis.getLiveChannels(colId, pageNum, 250, cb); },
+          function (err, channels, hasMore) {
+            if (err && collected.length === 0) return sendJson(res, 502, { ok: false, error: err.message });
+            (channels || []).forEach(function (c) {
+              if (!c || !c.channelCode || seenCode[c.channelCode]) return;
+              seenCode[c.channelCode] = true;
+              collected.push({
+                channelCode: c.channelCode,
+                index: c.index,
+                name: c.name,
+                logo: healImageUrl(c.logo || ""),
+                uhd: !!c.uhd,
+                now: c.now || "En vivo",
+              });
+            });
+            if (!err && hasMore && (channels || []).length > 0 && pageNum < 6) {
+              pageNum += 1;
+              return fetchNextPage();
+            }
+            liveChanCache[lcKey] = { at: Date.now(), channels: collected, hasMore: false };
+            sendJson(res, 200, { ok: true, channels: collected, hasMore: false }, req);
+          }
+        );
+      };
+      return fetchNextPage();
+    }
+
     return runWithLiveAuthRetry(
       function (cb) { magis.getLiveChannels(colId, lPage, lSize, cb); },
       function (err, channels, hasMore) {
@@ -1534,6 +1233,7 @@ var webServer = http.createServer(function (req, res) {
     var chCode = String((u.query && u.query.channelCode) || "").trim();
     var lSid = String((u.query && u.query.sid) || "default");
     var lMaxH = Math.max(0, parseInt((u.query && u.query.maxHeight) || "0", 10) || 0);
+    var lForceTranscode = u.query && u.query.forceTranscode === "1";
     if (!chCode) return sendJson(res, 400, { ok: false, error: "channelCode requerido" });
     streamEngine.killWebMp4(lSid);
     return resolveLiveChannelDirect(chCode, u.query && u.query.force === "1", function (err, liveStream) {
@@ -1544,6 +1244,7 @@ var webServer = http.createServer(function (req, res) {
         ownerKey: "web:" + lSid,
         maxHeight: lMaxH,
         deviceProfile: "web",
+        forceTranscode: lForceTranscode,
       }, function (hlsErr, sess) {
         if (hlsErr) return sendJson(res, 502, { ok: false, error: hlsErr.message });
         sendJson(res, 200, {
@@ -1570,11 +1271,11 @@ var webServer = http.createServer(function (req, res) {
     var forceRefresh = u.query && u.query.refresh === "1";
     var cached = castEngine.getCachedDevices();
     if (!forceRefresh && cached.at > 0 && Date.now() - cached.at < 35000) {
-      return sendJson(res, 200, { ok: true, devices: cached.devices, cached: true, active: getCastStatusSnapshot() }, req);
+      return sendJson(res, 200, { ok: true, devices: cached.devices, cached: true, active: castSession.getStatusSnapshot() }, req);
     }
     return castEngine.discoverDevices(LAN_IP, function (err, devices) {
       if (err) return sendJson(res, 500, { ok: false, error: err.message });
-      sendJson(res, 200, { ok: true, devices: devices, cached: false, active: getCastStatusSnapshot() }, req);
+      sendJson(res, 200, { ok: true, devices: devices, cached: false, active: castSession.getStatusSnapshot() }, req);
     });
   }
 
@@ -1592,270 +1293,15 @@ var webServer = http.createServer(function (req, res) {
   }
 
   if (pathname === "/api/cast/status" && req.method === "GET") {
-    return sendJson(res, 200, getCastStatusSnapshot());
+    return sendJson(res, 200, castSession.getStatusSnapshot());
   }
 
   if (pathname === "/api/cast/play" && req.method === "POST") {
     return readJsonBody(req, function (err, body) {
       if (err || !body) return sendJson(res, (err && err.statusCode) || 400, { ok: false, error: (err && err.message) || "JSON inválido" });
-      var host = String(body.host || "").trim();
-      var type = castEngine.normalizeType(body.type);
-      if (!type) return sendJson(res, 400, { ok: false, error: "Tipo de TV no soportado. Usá Google TV, Samsung o Roku." });
-      if (!castEngine.isValidHost(host)) return sendJson(res, 400, { ok: false, error: "Host del televisor inválido" });
-      var rawPort = parseInt(body.port, 10);
-      var port = rawPort >= 1 && rawPort <= 65535 ? rawPort : castEngine.DEFAULT_PORTS[type];
-      var contentId = String(body.contentId || "").trim();
-      var seriesId = String(body.seriesId || "").trim();
-      if (!contentId) return sendJson(res, 400, { ok: false, error: "Falta contentId del video" });
-
-      var myOpSeq = ++castOpSeq;
-      var isStale = function () { return myOpSeq !== castOpSeq; };
-
-      var resolvePayload = { contentId: contentId, seriesContentId: seriesId };
-      if (body.track !== undefined && body.track !== "" && !isNaN(parseInt(body.track, 10))) {
-        resolvePayload.trackIndex = parseInt(body.track, 10);
-      }
-
-      function resolveWithRetry(attempt, done) {
-        callVodRaw("resolve", resolvePayload, function (rErr, data) {
-          if (isStale()) return done(null, null, true);
-          if (!rErr && data && data.returnValue && data.proxyPath) {
-            return done(null, data, false);
-          }
-          if (attempt < 1) {
-            console.log("[cast] resolve falló (" + ((rErr && rErr.message) || "sin proxyPath") + "), reintentando...");
-            return setTimeout(function () {
-              if (isStale()) return done(null, null, true);
-              resolveWithRetry(attempt + 1, done);
-            }, 600);
-          }
-          done(rErr || new Error("No se pudo resolver el video para TV"), null, false);
-        });
-      }
-
-      resolveWithRetry(0, function (rErr, data, cancelled) {
-        if (cancelled || isStale()) {
-          return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-        }
-        if (rErr || !data) {
-          return sendJson(res, 502, { ok: false, error: (rErr && rErr.message) || "No se pudo resolver el video para TV" });
-        }
-
-        buildResolvedStreamEntry(data, function (entry) {
-          if (isStale()) {
-            return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-          }
-          var defaultAudio = body.audio !== undefined && body.audio !== ""
-            ? parseInt(body.audio, 10)
-            : streamEngine.pickPreferredAudio(entry.audioTracks);
-
-          var defaultDevName = type === "chromecast" ? "Google TV" : type === "dlna" ? "Samsung TV" : "Roku TV";
-          var cachedDevs = (castEngine.getCachedDevices() && castEngine.getCachedDevices().devices) || [];
-          var matchedDev = cachedDevs.find(function (d) { return d && d.host === host && d.type === type; }) || null;
-          var devModel = String(body.model || (matchedDev && matchedDev.model) || "");
-          var devName = String(body.deviceName || (matchedDev && matchedDev.name) || defaultDevName);
-          var prof = castEngine.classifyDeviceProfile(type, devModel, devName);
-          var deviceInfo = {
-            id: type + ":" + host + ":" + port,
-            name: devName,
-            model: devModel,
-            host: host,
-            port: port,
-            dmrPath: body.dmrPath || (matchedDev && matchedDev.dmrPath) || undefined,
-            type: type,
-            profileId: body.profileId || prof.profileId,
-            profileLabel: prof.profileLabel,
-          };
-
-          var inputEpisodes = Array.isArray(body.episodes) ? body.episodes.map(function (e, idx) {
-            return { id: e.id, number: e.number || (idx + 1), title: e.title || "", duration: e.duration || "" };
-          }) : [];
-          var inputEpIndex = typeof body.epIndex === "number" ? body.epIndex : inputEpisodes.findIndex(function (e) { return e.id === contentId; });
-
-          function buildSessionObj(clientObj, prevVol) {
-            return {
-              device: deviceInfo,
-              client: clientObj,
-              streamEntry: entry,
-              contentId: contentId,
-              seriesId: seriesId,
-              episodes: inputEpisodes,
-              seasons: Array.isArray(body.seasons) ? body.seasons : [],
-              epIndex: inputEpIndex,
-              autoNextEnabled: body.autoNext !== false && !!seriesId,
-              advancingNext: false,
-              loadingMedia: false,
-              nextTimer: null,
-              upNextStatus: "",
-              ffEndedCleanly: false,
-              sessionNonce: "",
-              hlsId: "",
-              maxHeight: parseInt(body.maxHeight, 10) || 0,
-              title: String(body.title || data.name || "JellyTV"),
-              subtitle: String(body.subtitle || ""),
-              poster: String(body.poster || ""),
-              duration: Number(body.duration) || entry.duration || 0,
-              audioTracks: entry.audioTracks,
-              audioIndex: isNaN(defaultAudio) ? 0 : defaultAudio,
-              subtitles: entry.subtitles,
-              subIndex: body.subIndex !== undefined ? parseInt(body.subIndex, 10) : -1,
-              seekOffset: Math.max(0, Math.floor(Number(body.start) || 0)),
-              currentTime: 0,
-              playerState: "BUFFERING",
-              volume: typeof prevVol === "number" && !isNaN(prevVol) ? prevVol : 1,
-              modeLabel: "",
-              error: "",
-            };
-          }
-
-          function createAndLaunchFresh() {
-            if (isStale()) {
-              return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-            }
-            var switchingDifferentTv = !!(activeCast && activeCast.device && activeCast.device.id !== deviceInfo.id);
-            teardownActiveCast(switchingDifferentTv, function () {
-              if (isStale()) {
-                return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-              }
-              // Si recién se detuvo esta misma Google TV hace <650ms, dar margen para que cierre el receptor previo
-              var stopElapsed = Date.now() - lastCastStopAt;
-              var cooldownMs = type === "chromecast" && lastStoppedDeviceId === deviceInfo.id && stopElapsed < 650
-                ? (650 - stopElapsed)
-                : 0;
-
-              setTimeout(function () {
-                if (isStale()) {
-                  return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-                }
-
-                var boundClient = null;
-                var lastProgSavedAt = 0;
-                var onUpdate = function (upd) {
-                  if (!activeCast || activeCast.client !== boundClient) return;
-                  if (typeof upd.volume === "number" && !isNaN(upd.volume)) activeCast.volume = upd.volume;
-                  // Ignorar estados transitorios/errores del stream anterior mientras se carga uno nuevo
-                  if (activeCast.loadingMedia) return;
-
-                  if (upd.playerState) activeCast.playerState = upd.playerState;
-                  if (typeof upd.currentTime === "number" && !isNaN(upd.currentTime)) activeCast.currentTime = upd.currentTime;
-                  if (typeof upd.duration === "number" && upd.duration > 30 && activeCast.duration <= 0) {
-                    activeCast.duration = Math.floor(upd.duration);
-                  }
-                  if (upd.error) activeCast.error = upd.error;
-
-                  var realPos = Math.max(0, Math.floor((activeCast.seekOffset || 0) + (activeCast.currentTime || 0)));
-                  var now = Date.now();
-                  if (realPos > 15 && now - lastProgSavedAt > 15000) {
-                    lastProgSavedAt = now;
-                    var pKey = activeCast.seriesId || activeCast.contentId;
-                    updateServerProgress(pKey, {
-                      item: {
-                        id: pKey,
-                        title: activeCast.title,
-                        poster: activeCast.poster || "",
-                        kind: activeCast.seriesId ? "serie" : "película",
-                        type: activeCast.seriesId ? "teleplay" : "movie",
-                      },
-                      position: realPos,
-                      duration: activeCast.duration || 0,
-                      epId: activeCast.seriesId ? activeCast.contentId : "",
-                      epLabel: activeCast.seriesId && activeCast.epIndex >= 0
-                        ? "Ep " + ((activeCast.episodes && activeCast.episodes[activeCast.epIndex] && activeCast.episodes[activeCast.epIndex].number) || (activeCast.epIndex + 1))
-                        : "",
-                    });
-                  }
-
-                  if (activeCast.seriesId && activeCast.autoNextEnabled && !activeCast.advancingNext && hasNextCastEpisode(activeCast)) {
-                    var finishedChromecast = upd.playerState === "IDLE" && upd.idleReason === "FINISHED";
-                    var nearEnd = activeCast.duration > 60 && realPos >= activeCast.duration - 35;
-                    var finishedDlnaOrRoku = upd.idleReason === "STOPPED" && (activeCast.ffEndedCleanly || nearEnd);
-                    if (finishedChromecast || finishedDlnaOrRoku) {
-                      var snapNonce = activeCast.sessionNonce;
-                      activeCast.upNextStatus = "Pasando al siguiente episodio...";
-                      if (activeCast.nextTimer) clearTimeout(activeCast.nextTimer);
-                      activeCast.nextTimer = setTimeout(function () {
-                        if (activeCast && activeCast.sessionNonce === snapNonce && !activeCast.advancingNext) {
-                          advanceCastEpisode(1, true);
-                        }
-                      }, 1600);
-                    }
-                  }
-                };
-
-                var onClose = function () {
-                  if (activeCast && activeCast.client === boundClient) {
-                    streamEngine.stopOwnerHls("cast");
-                    activeCast = null;
-                  }
-                };
-
-                var client = type === "chromecast"
-                  ? castEngine.createChromecastClient(host, port, onUpdate, onClose)
-                  : type === "dlna"
-                    ? castEngine.createDlnaClient(host, port, onUpdate, onClose, { dmrPath: body.dmrPath })
-                    : castEngine.createRokuClient(host, port, onUpdate, onClose);
-                boundClient = client;
-
-                client.connect(function (cErr) {
-                  if (isStale()) {
-                    try { client.destroy(); } catch (e) {}
-                    return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-                  }
-                  if (cErr) {
-                    try { client.destroy(); } catch (e) {}
-                    return sendJson(res, 502, { ok: false, error: cErr.message });
-                  }
-
-                  var sessionObj = buildSessionObj(client, 1);
-                  activeCast = sessionObj;
-                  if (seriesId) hydrateCastEpisodeQueue(activeCast);
-
-                  launchCastMediaOnCurrentSession(sessionObj.seekOffset, sessionObj.audioIndex, sessionObj.subIndex, function (lErr, snap) {
-                    if (isStale() || activeCast !== sessionObj) {
-                      return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-                    }
-                    if (lErr) {
-                      if (activeCast === sessionObj) teardownActiveCast(false);
-                      return sendJson(res, 502, { ok: false, error: lErr.message });
-                    }
-                    sendJson(res, 200, { ok: true, status: snap });
-                  });
-                });
-              }, cooldownMs);
-            });
-          }
-
-          // Reutilizar conexión TLS viva si cambiamos de título en la MISMA Google TV (evita cerrar/relanzar la app)
-          var canReuseChromecast = type === "chromecast" &&
-            activeCast &&
-            activeCast.device &&
-            activeCast.device.id === deviceInfo.id &&
-            activeCast.client &&
-            typeof activeCast.client.isAlive === "function" &&
-            activeCast.client.isAlive();
-
-          if (canReuseChromecast) {
-            var reusedClient = activeCast.client;
-            var prevVol = activeCast.volume;
-            if (activeCast.nextTimer) { clearTimeout(activeCast.nextTimer); activeCast.nextTimer = null; }
-            var reusedSession = buildSessionObj(reusedClient, prevVol);
-            activeCast = reusedSession;
-            if (seriesId) hydrateCastEpisodeQueue(activeCast);
-
-            return launchCastMediaOnCurrentSession(reusedSession.seekOffset, reusedSession.audioIndex, reusedSession.subIndex, function (lErr, snap) {
-              if (isStale() || activeCast !== reusedSession) {
-                return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-              }
-              if (lErr) {
-                console.log("[cast] fallo al reutilizar sesión de Google TV, reconectando limpio:", lErr.message);
-                return createAndLaunchFresh();
-              }
-              sendJson(res, 200, { ok: true, status: snap });
-            });
-          }
-
-          createAndLaunchFresh();
-        });
+      castSession.playVod(body, function (cErr, result) {
+        if (cErr) return sendJson(res, cErr.statusCode || 502, { ok: false, error: cErr.message });
+        sendJson(res, 200, result);
       });
     });
   }
@@ -1863,168 +1309,9 @@ var webServer = http.createServer(function (req, res) {
   if (pathname === "/api/cast/play-live" && req.method === "POST") {
     return readJsonBody(req, function (err, body) {
       if (err || !body) return sendJson(res, (err && err.statusCode) || 400, { ok: false, error: (err && err.message) || "JSON inválido" });
-      var host = String(body.host || "").trim();
-      var type = castEngine.normalizeType(body.type);
-      if (!type) return sendJson(res, 400, { ok: false, error: "Tipo de TV no soportado. Usá Google TV, Samsung o Roku." });
-      if (!castEngine.isValidHost(host)) return sendJson(res, 400, { ok: false, error: "Host del televisor inválido" });
-      var rawPort = parseInt(body.port, 10);
-      var port = rawPort >= 1 && rawPort <= 65535 ? rawPort : castEngine.DEFAULT_PORTS[type];
-      var channelCode = String(body.channelCode || "").trim();
-      if (!channelCode) return sendJson(res, 400, { ok: false, error: "Falta channelCode del canal en vivo" });
-
-      var myOpSeq = ++castOpSeq;
-      var isStale = function () { return myOpSeq !== castOpSeq; };
-
-      resolveLiveChannelDirect(channelCode, !!body.force, function (rErr, liveStream) {
-        if (isStale()) return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-        if (rErr || !liveStream) {
-          return sendJson(res, 502, { ok: false, error: (rErr && rErr.message) || "No se pudo resolver el canal en vivo" });
-        }
-
-        var defaultDevName = type === "chromecast" ? "Google TV" : type === "dlna" ? "Samsung TV" : "Roku TV";
-        var cachedDevs = (castEngine.getCachedDevices() && castEngine.getCachedDevices().devices) || [];
-        var matchedDev = cachedDevs.find(function (d) { return d && d.host === host && d.type === type; }) || null;
-        var devModel = String(body.model || (matchedDev && matchedDev.model) || "");
-        var devName = String(body.deviceName || (matchedDev && matchedDev.name) || defaultDevName);
-        var prof = castEngine.classifyDeviceProfile(type, devModel, devName);
-        var deviceInfo = {
-          id: type + ":" + host + ":" + port,
-          name: devName,
-          model: devModel,
-          host: host,
-          port: port,
-          dmrPath: body.dmrPath || (matchedDev && matchedDev.dmrPath) || undefined,
-          type: type,
-          profileId: body.profileId || prof.profileId,
-          profileLabel: prof.profileLabel,
-        };
-
-        var inputChannels = Array.isArray(body.channels) ? body.channels.map(function (c) {
-          return { channelCode: c.channelCode, name: c.name || c.channelCode, logo: c.logo || "" };
-        }) : [];
-        var chIdx = typeof body.channelIndex === "number"
-          ? body.channelIndex
-          : inputChannels.findIndex(function (c) { return c.channelCode === channelCode; });
-
-        function buildLiveSessionObj(clientObj, prevVol) {
-          return {
-            isLive: true,
-            device: deviceInfo,
-            client: clientObj,
-            liveStream: liveStream,
-            channelCode: channelCode,
-            channels: inputChannels,
-            channelIndex: chIdx,
-            contentId: "live:" + channelCode,
-            seriesId: "",
-            episodes: [],
-            seasons: [],
-            epIndex: -1,
-            autoNextEnabled: false,
-            advancingNext: false,
-            loadingMedia: false,
-            nextTimer: null,
-            upNextStatus: "",
-            ffEndedCleanly: false,
-            sessionNonce: "",
-            hlsId: "",
-            maxHeight: parseInt(body.maxHeight, 10) || 0,
-            title: String(body.title || liveStream.name || channelCode),
-            subtitle: "TV en Vivo",
-            poster: String(body.poster || ""),
-            duration: 0,
-            audioTracks: [],
-            audioIndex: 0,
-            subtitles: [],
-            subIndex: -1,
-            seekOffset: 0,
-            currentTime: 0,
-            playerState: "BUFFERING",
-            volume: typeof prevVol === "number" && !isNaN(prevVol) ? prevVol : 1,
-            modeLabel: "",
-            error: "",
-          };
-        }
-
-        function createAndLaunchLive() {
-          if (isStale()) return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-          var switchingDifferentTv = !!(activeCast && activeCast.device && activeCast.device.id !== deviceInfo.id);
-          teardownActiveCast(switchingDifferentTv, function () {
-            if (isStale()) return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-            var boundClient = null;
-            var onUpdate = function (upd) {
-              if (!activeCast || activeCast.client !== boundClient) return;
-              if (typeof upd.volume === "number" && !isNaN(upd.volume)) activeCast.volume = upd.volume;
-              if (activeCast.loadingMedia) return;
-              if (upd.playerState) activeCast.playerState = upd.playerState;
-              if (upd.error) activeCast.error = upd.error;
-            };
-            var onClose = function () {
-              if (activeCast && activeCast.client === boundClient) {
-                streamEngine.stopOwnerHls("cast");
-                streamEngine.killActiveDlnaFf();
-                activeCast = null;
-              }
-            };
-            var client = type === "chromecast"
-              ? castEngine.createChromecastClient(host, port, onUpdate, onClose)
-              : type === "dlna"
-                ? castEngine.createDlnaClient(host, port, onUpdate, onClose, { dmrPath: deviceInfo.dmrPath })
-                : castEngine.createRokuClient(host, port, onUpdate, onClose);
-            boundClient = client;
-
-            client.connect(function (cErr) {
-              if (isStale()) {
-                try { client.destroy(); } catch (e) {}
-                return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-              }
-              if (cErr) {
-                try { client.destroy(); } catch (e) {}
-                return sendJson(res, 502, { ok: false, error: cErr.message });
-              }
-              var sessionObj = buildLiveSessionObj(client, 1);
-              activeCast = sessionObj;
-              launchCastLiveOnCurrentSession(function (lErr, snap) {
-                if (isStale() || activeCast !== sessionObj) {
-                  return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-                }
-                if (lErr) {
-                  if (activeCast === sessionObj) teardownActiveCast(false);
-                  return sendJson(res, 502, { ok: false, error: lErr.message });
-                }
-                sendJson(res, 200, { ok: true, status: snap });
-              });
-            });
-          });
-        }
-
-        var canReuseChromecast = type === "chromecast" &&
-          activeCast &&
-          activeCast.device &&
-          activeCast.device.id === deviceInfo.id &&
-          activeCast.client &&
-          typeof activeCast.client.isAlive === "function" &&
-          activeCast.client.isAlive();
-
-        if (canReuseChromecast) {
-          var reusedClient = activeCast.client;
-          var prevVol = activeCast.volume;
-          if (activeCast.nextTimer) { clearTimeout(activeCast.nextTimer); activeCast.nextTimer = null; }
-          var reusedSession = buildLiveSessionObj(reusedClient, prevVol);
-          activeCast = reusedSession;
-          return launchCastLiveOnCurrentSession(function (lErr, snap) {
-            if (isStale() || activeCast !== reusedSession) {
-              return sendJson(res, 200, { ok: false, cancelled: true, error: "Transmisión cancelada" });
-            }
-            if (lErr) {
-              console.log("[cast-live] fallo al reutilizar sesión de Google TV, reconectando:", lErr.message);
-              return createAndLaunchLive();
-            }
-            sendJson(res, 200, { ok: true, status: snap });
-          });
-        }
-
-        createAndLaunchLive();
+      castSession.playLive(body, function (cErr, result) {
+        if (cErr) return sendJson(res, cErr.statusCode || 502, { ok: false, error: cErr.message });
+        sendJson(res, 200, result);
       });
     });
   }
@@ -2032,133 +1319,10 @@ var webServer = http.createServer(function (req, res) {
   if (pathname === "/api/cast/control" && req.method === "POST") {
     return readJsonBody(req, function (err, body) {
       if (err || !body) return sendJson(res, (err && err.statusCode) || 400, { ok: false, error: (err && err.message) || "JSON inválido" });
-      var action = String(body.action || "");
-
-      if (action === "stop") {
-        castOpSeq++;
-        return teardownActiveCast(true, function () {
-          sendJson(res, 200, { ok: true, status: { active: false } });
-        });
-      }
-      if (!activeCast) return sendJson(res, 200, { ok: true, status: { active: false } });
-      var cast = activeCast;
-
-      if (action === "pause") {
-        return cast.client.pause(function () {
-          if (activeCast === cast) cast.playerState = "PAUSED";
-          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-        });
-      }
-      if (action === "resume") {
-        return cast.client.resume(function () {
-          if (activeCast === cast) cast.playerState = "PLAYING";
-          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-        });
-      }
-      if (action === "volume") {
-        var vol = Math.max(0, Math.min(1, Number(body.value)));
-        return cast.client.setVolume(vol, function () {
-          if (activeCast === cast) cast.volume = vol;
-          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-        });
-      }
-      if (action === "subtitle") {
-        var sIdx = parseInt(body.value, 10);
-        cast.subIndex = isNaN(sIdx) ? -1 : sIdx;
-        if (cast.device && (cast.device.type === "dlna" || cast.device.type === "roku")) {
-          var curPosS = Math.floor((cast.seekOffset || 0) + (cast.currentTime || 0));
-          return launchCastMediaOnCurrentSession(curPosS, cast.audioIndex, cast.subIndex, function (sErr, snap) {
-            if (sErr) return sendJson(res, 502, { ok: false, error: sErr.message });
-            sendJson(res, 200, { ok: true, status: snap });
-          });
-        }
-        return cast.client.setSubtitle(cast.subIndex >= 0 ? cast.subIndex + 1 : 0, function () {
-          sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-        });
-      }
-      if (action === "seek") {
-        if (cast.isLive) {
-          return sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-        }
-        var target = Math.max(0, Math.floor(Number(body.value) || 0));
-        // Seek instantáneo nativo si el destino ya está dentro del búfer HLS generado (0ms!)
-        if (cast.client && cast.client.supportsNativeSeek && cast.hlsId) {
-          var transcodedSec = streamEngine.getTranscodedDuration(cast.hlsId);
-          var winStart = cast.seekOffset || 0;
-          var winEnd = winStart + transcodedSec - 3;
-          if (target >= winStart && target <= winEnd) {
-            var rel = target - winStart;
-            return cast.client.seek(rel, function (skErr) {
-              if (!skErr && activeCast === cast) {
-                cast.currentTime = rel;
-                return sendJson(res, 200, { ok: true, instantSeek: true, status: getCastStatusSnapshot() });
-              }
-              if (activeCast !== cast) return sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-              launchCastMediaOnCurrentSession(target, cast.audioIndex, cast.subIndex, function (sErr, snap) {
-                if (sErr && sErr.message === "Sesión cancelada") return sendJson(res, 200, { ok: false, cancelled: true });
-                if (sErr) return sendJson(res, 502, { ok: false, error: sErr.message });
-                sendJson(res, 200, { ok: true, status: snap });
-              });
-            });
-          }
-        }
-        return launchCastMediaOnCurrentSession(target, cast.audioIndex, cast.subIndex, function (sErr, snap) {
-          if (sErr && sErr.message === "Sesión cancelada") return sendJson(res, 200, { ok: false, cancelled: true });
-          if (sErr) return sendJson(res, 502, { ok: false, error: sErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "audio") {
-        var newAudio = Math.max(0, parseInt(body.value, 10) || 0);
-        var curPos = Math.floor((cast.seekOffset || 0) + (cast.currentTime || 0));
-        return launchCastMediaOnCurrentSession(curPos, newAudio, cast.subIndex, function (aErr, snap) {
-          if (aErr) return sendJson(res, 502, { ok: false, error: aErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "quality") {
-        cast.maxHeight = Math.max(0, parseInt(body.value, 10) || 0);
-        if (cast.isLive) {
-          return launchCastLiveOnCurrentSession(function (qErr, snap) {
-            if (qErr) return sendJson(res, 502, { ok: false, error: qErr.message });
-            sendJson(res, 200, { ok: true, status: snap });
-          }, cast.maxHeight > 0);
-        }
-        var curPosQ = Math.floor((cast.seekOffset || 0) + (cast.currentTime || 0));
-        return launchCastMediaOnCurrentSession(curPosQ, cast.audioIndex, cast.subIndex, function (qErr, snap) {
-          if (qErr) return sendJson(res, 502, { ok: false, error: qErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "nextChannel" || (action === "nextEpisode" && cast.isLive)) {
-        return switchCastLiveChannel(1, function (nErr, snap) {
-          if (nErr) return sendJson(res, 400, { ok: false, error: nErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "prevChannel" || (action === "prevEpisode" && cast.isLive)) {
-        return switchCastLiveChannel(-1, function (pErr, snap) {
-          if (pErr) return sendJson(res, 400, { ok: false, error: pErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "nextEpisode") {
-        return advanceCastEpisode(1, false, function (nErr, snap) {
-          if (nErr) return sendJson(res, 400, { ok: false, error: nErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "prevEpisode") {
-        return advanceCastEpisode(-1, false, function (pErr, snap) {
-          if (pErr) return sendJson(res, 400, { ok: false, error: pErr.message });
-          sendJson(res, 200, { ok: true, status: snap });
-        });
-      }
-      if (action === "toggleAutoNext") {
-        cast.autoNextEnabled = body.value !== undefined ? !!body.value : !cast.autoNextEnabled;
-        return sendJson(res, 200, { ok: true, status: getCastStatusSnapshot() });
-      }
-      sendJson(res, 400, { ok: false, error: "Acción desconocida: " + action });
+      castSession.control(body, function (cErr, result) {
+        if (cErr) return sendJson(res, cErr.statusCode || 502, { ok: false, error: cErr.message });
+        sendJson(res, 200, result);
+      });
     });
   }
 
@@ -2191,7 +1355,7 @@ function gracefulShutdown(signal) {
   shuttingDown = true;
   console.log("[jellytv] Recibida señal " + signal + ", limpiando procesos FFmpeg y cachés...");
   try { clearInterval(pruneInterval); } catch (e) {}
-  teardownActiveCast(false);
+  castSession.teardown(false);
   streamEngine.shutdownAll();
   flushUserStateSync();
   catalogEngine.flushCacheSync();
@@ -2200,6 +1364,9 @@ function gracefulShutdown(signal) {
 }
 process.on("SIGTERM", function () { gracefulShutdown("SIGTERM"); });
 process.on("SIGINT", function () { gracefulShutdown("SIGINT"); });
+
+webServer.keepAliveTimeout = 65000;
+webServer.headersTimeout = 66000;
 
 webServer.listen(WEB_PORT, "0.0.0.0", function () {
   console.log("=================================================================");
@@ -2217,10 +1384,11 @@ webServer.listen(WEB_PORT, "0.0.0.0", function () {
     });
   }, 1500);
 
-  // Refresco periódico silencioso de TVs cada 90s
+  // Refresco periódico silencioso de TVs cada 5 min (solo SSDP/mDNS y omitido mientras hay Cast activo para no saturar Wi-Fi)
   var tvTimer = setInterval(function () {
-    castEngine.discoverDevices(LAN_IP, function () {});
-  }, 90000);
+    if (castSession.getActive()) return;
+    castEngine.discoverDevices(LAN_IP, { skipTcpScan: true }, function () {});
+  }, 300000);
   if (tvTimer.unref) tvTimer.unref();
 
   // Pre-calentar índice local y cachés semanales de plataformas en segundo plano

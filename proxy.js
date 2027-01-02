@@ -1,1 +1,954 @@
-"use strict";var http=require("http"),https=require("https"),crypto=require("crypto"),urlmod=require("url"),tsIndexer=require("./ts-indexer"),dnsx=require("./dnsx"),upstream=require("./upstream"),MAX_TOKENS=6,tokens={},order=[],subtitleTokens={},subtitleOrder=[],MAX_SUBTITLES=12,server=null,port=0,httpAgent=new http.Agent({keepAlive:!0,maxSockets:4,keepAliveMsecs:15e3}),httpsAgent=new https.Agent({keepAlive:!0,maxSockets:4,keepAliveMsecs:15e3,rejectUnauthorized:!1}),activeToken=null,activeUpstreams=[],TS_PACKET_BYTES=188,HLS_SEGMENT_SECONDS=10,stats={reqs:0,errors:0,timeouts:0,badStatus:0,lastError:"",lastStatus:0,lastAt:0,hls:[],seg:[]};function destroyConnection(e){if(e){if(e.up){try{e.up.unpipe()}catch(e){}try{"function"==typeof e.up.destroy&&e.up.destroy()}catch(e){}try{e.up.socket&&e.up.socket.destroy()}catch(e){}e.up=null}try{e.upstream&&e.upstream.abort()}catch(e){}try{e.upstream&&e.upstream.socket&&e.upstream.socket.destroy()}catch(e){}try{e.res&&!e.res.finished&&e.res.destroy()}catch(e){}e.upstream=null,e.res=null,e.req=null}}function killActiveStreams(){for(;activeUpstreams.length>0;)destroyConnection(activeUpstreams.shift())}function remember(e,t){for(tokens[e]=t,order.push(e);order.length>MAX_TOKENS;){var r=order.shift();r&&delete tokens[r]}}function isCacheFlyIp(e){return!!e&&(/^66\.225\./.test(e)||/^205\.234\./.test(e)||/^167\.99\./.test(e))}function resolveHostIp(e,t){if(!e)return t("");if(e.resolvedIp&&dnsx.isIpv4(e.resolvedIp))return t(e.resolvedIp);var r=urlmod.parse(e.url||"").hostname;if(!r||dnsx.isIpv4(r))return e.resolvedIp=r||"",t(e.resolvedIp);var s=dnsx.cached(r);if(s&&s.ips&&s.ips.length)return e.resolvedIp=dnsx.dial(r,s.ips),t(e.resolvedIp);dnsx.resolve(r,function(s,n){!s&&n&&n.ips&&n.ips.length?e.resolvedIp=dnsx.dial(r,n.ips):e.resolvedIp=r,t(e.resolvedIp)})}function normalizeBackups(e){var t=[];if(!Array.isArray(e))return t;for(var r=0;r<e.length;r++){var s=e[r];s&&("string"==typeof s?t.push({url:s,headers:null}):s.url&&t.push({url:s.url,headers:s.headers||null}))}return t}function add(e,t,r,s,n,o,a){var i=crypto.randomBytes(12).toString("hex"),l={url:e,backupUrls:normalizeBackups(n),backupIndex:0,headers:t||{},duration:Number(r)||0,contentLength:0,lengthWaiters:null,resolvedIp:s||"",isLive:!!o,is247:!!a,manifestCount:0,at:Date.now()};remember(i,l);var c=urlmod.parse(e||"");if(c.hostname&&!dnsx.isIpv4(c.hostname)&&!l.resolvedIp){var u=dnsx.cached(c.hostname);u&&u.ips&&u.ips.length&&(l.resolvedIp=dnsx.dial(c.hostname,u.ips)),dnsx.resolve(c.hostname,function(e,t){!e&&t&&t.ips&&t.ips.length&&(l.resolvedIp=dnsx.dial(c.hostname,t.ips))})}return i}function addSubtitle(e){var t=crypto.randomBytes(12).toString("hex");for(subtitleTokens[t]={url:e,at:Date.now()},subtitleOrder.push(t);subtitleOrder.length>MAX_SUBTITLES;){var r=subtitleOrder.shift();r&&delete subtitleTokens[r]}return baseUrl()+"/sub/"+t+".srt"}function sendSubtitle(e,t,r){resolveHostIp(r,function(e){var s=urlmod.parse(r.url||""),n="https:"===s.protocol,o=s.hostname,a=e||o,i=n?443:80,l=s.port||i,c={hostname:a,host:a,servername:o,rejectUnauthorized:!1,port:l,path:s.path,method:"GET",headers:{"User-Agent":"Ranger/4.9.4-17294ac0",Accept:"*/*",Host:s.host||o+(l!==i?":"+l:"")},agent:upstream.agentFor(n,a,l)||(n?httpsAgent:httpAgent)},u=!1,d=(n?https:http).request(c,function(e){var r=[];e.on("data",function(e){r.push(e)}),e.on("end",function(){if(!u){var s=Buffer.concat(r),n=e.statusCode>=200&&e.statusCode<300;t.writeHead(n?200:502,{"Content-Type":"text/plain; charset=utf-8","Content-Length":s.length,"Access-Control-Allow-Origin":"*","Cache-Control":"private, max-age=300"}),t.end(s)}})});d.setTimeout(2e4,function(){try{d.abort()}catch(e){}}),d.on("error",function(){if(!u){u=!0;try{t.writeHead(502,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),t.end("subtitle upstream error")}catch(e){}}}),d.end()})}function isCacheFlyHost(e,t){return!!isCacheFlyIp(t)||/swzablvpm|kyalbhxgw|m3x8o50te|qnrgmzpcw|faolmbghu/i.test(String(e||""))}function mediaRequest(e,t,r,s){var n=urlmod.parse(e.url||""),o=n.hostname,a=s||e.resolvedIp;if(!a&&o){var i=dnsx.cached(o);i&&i.ips&&i.ips.length&&(a=dnsx.dial(o,i.ips),e.resolvedIp=a)}a||(a=o);var l="https:"===n.protocol,c=!(!e._maskSni||!isCacheFlyHost(o,a));c&&(l=!0);var u,d={};for(u in e.headers)Object.prototype.hasOwnProperty.call(e.headers,u)&&(d[u]=e.headers[u]);for(u in r||{})Object.prototype.hasOwnProperty.call(r,u)&&(d[u]=r[u]);var p=l?443:80,h=c&&"80"===n.port?443:n.port||p;d.Host=n.host||o+(h!==p?":"+h:"");var f=upstream.agentFor(l,a,h);return f||(f=l?httpsAgent:httpAgent),{secure:l,options:{hostname:a,host:a,servername:c?"cachefly.net":o,rejectUnauthorized:!1,port:h,path:n.path,method:t,headers:d,agent:f}}}function sourceLength(e,t){if(e.contentLength>0)return t(null,e.contentLength);e.lengthWaiters?e.lengthWaiters.push(t):(e.lengthWaiters=[t],resolveHostIp(e,function(t){var r=mediaRequest(e,"GET",{Range:"bytes=0-0"},t),s=(r.secure?https:http).request(r.options,function(t){var r=/\/(\d+)$/.exec(String(t.headers["content-range"]||"")),s=r?parseInt(r[1],10):parseInt(t.headers["content-length"],10);t.resume();var n=e.lengthWaiters||[];e.lengthWaiters=null,s>0&&(e.contentLength=s);for(var o=0;o<n.length;o++)n[o](s>0?null:new Error("el CDN no informó el tamaño"),s)});s.setTimeout(15e3,function(){try{s.abort()}catch(e){}}),s.on("error",function(t){var r=e.lengthWaiters||[];e.lengthWaiters=null;for(var s=0;s<r.length;s++)r[s](t)}),s.end()}))}function readRange(e,t,r,s){resolveHostIp(e,function(n){var o=mediaRequest(e,"GET",{Range:"bytes="+t+"-"+r},n),a=(o.secure?https:http).request(o.options,function(e){var t=[];e.on("data",function(e){t.push(e)}),e.on("end",function(){s(e.statusCode>=200&&e.statusCode<300?null:new Error("rango rechazado"),Buffer.concat(t))})});a.setTimeout(25e3,function(){try{a.abort()}catch(e){}}),a.on("error",function(e){s(e)}),a.end()})}function sendVirtualHls(e,t,r,s){sourceLength(s,function(n,o){if(n)return t.writeHead(502,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("no se pudo crear el manifiesto HLS");s.indexer||(s.indexer=tsIndexer.create(o,function(e,t,r){readRange(s,e,t,r)}),s.indexer.start());var a=s.indexer;if(a.segments.length||a.complete){for(var i=["#EXTM3U","#EXT-X-VERSION:4","#EXT-X-PLAYLIST-TYPE:VOD","#EXT-X-TARGETDURATION:"+HLS_SEGMENT_SECONDS,"#EXT-X-MEDIA-SEQUENCE:0"],l=0;l<a.segments.length;l++){var c=a.segments[l];i.push("#EXTINF:"+c.duration.toFixed(3)+","),i.push("#EXT-X-BYTERANGE:"+(c.end-c.start+1)+"@"+c.start),i.push("stream.ts")}a.complete&&i.push("#EXT-X-ENDLIST");var u=i.join("\n")+"\n";t.writeHead(200,{"Content-Type":"application/vnd.apple.mpegurl","Content-Length":Buffer.byteLength(u),"Access-Control-Allow-Origin":"*","Cache-Control":"no-store"}),t.end(u)}else a.when(function(){sendVirtualHls(e,t,r,s)})})}function base64Url(e){return new Buffer(String(e),"utf8").toString("base64").replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/g,"")}function fromBase64Url(e){for(var t=String(e).replace(/-/g,"+").replace(/_/g,"/");t.length%4;)t+="=";return new Buffer(t,"base64").toString("utf8")}function hlsChildUrl(e,t,r){return r&&0!==r.indexOf("data:")?baseUrl()+"/hls/"+e+"/"+base64Url(urlmod.resolve(t,r)):r}function noteHls(e,t,r){var s,n,o,a,i,l,c,u=0,d="LIVE",p=0,h="",f=0,g="";for(i=0;i<e.length;i++)(l=e[i]||"")&&"#"!==l.charAt(0)?u++:(0===l.indexOf("#EXT-X-PLAYLIST-TYPE:")&&(d=l.slice(22).trim()),0===l.indexOf("#EXT-X-ENDLIST")&&(f=1),(c=/^#EXT-X-TARGETDURATION:\s*([\d.]+)/.exec(l))&&(p=parseFloat(c[1])||0),0===l.indexOf("#EXT-X-MEDIA-SEQUENCE:")&&(h=l.slice(22).trim()),0===l.indexOf("#EXT-X-START:")&&(g=l.slice(13).trim()));if(s=u,n=h,r)for(o=String(r||"").split(/\r?\n/),s=0,a=0;a<o.length;a++)o[a]&&"#"!==o[a].charAt(0)&&s++,0===(o[a]||"").indexOf("#EXT-X-MEDIA-SEQUENCE:")&&(n=o[a].slice(22).trim());for(stats.hls.push({at:Date.now(),segs:u,out:s,type:String(d||"LIVE").slice(0,8),end:f,tgt:p,ms:String(h||"").slice(0,14),oms:String(n||"").slice(0,14),st:String(g||"").slice(0,22),l247:t?1:0});stats.hls.length>6;)stats.hls.shift()}function rewriteHlsManifest(e,t,r,s,n,o){for(var a=String(e||"").replace(/^\uFEFF/,"").split(/\r?\n/),i=0;i<a.length;i++){var l=a[i];l&&("#"!==l.charAt(0)?a[i]=hlsChildUrl(t,r,l):-1!==l.indexOf("URI=")&&(a[i]=l.replace(/URI=("|')([^"']+)\1/g,function(e,s,n){return"URI="+s+hlsChildUrl(t,r,n)+s})))}var c,u,d,p=!1,h=0,f=[],g=!1;for(c=0;c<a.length;c++)0!==(u=a[c]||"").indexOf("#EXT-X-PLAYLIST-TYPE:VOD")&&0!==u.indexOf("#EXT-X-ENDLIST")||(p=!0),-1===u.indexOf("-STREAM-INF")&&0!==u.indexOf("#EXT-X-MEDIA:")||(g=!0),(d=/^#EXT-X-TARGETDURATION:\s*([\d.]+)/.exec(u))&&(h=parseFloat(d[1])||0),0===u.indexOf("#EXTINF")&&f.push(c);if(s&&!p){if(f.length>=5){var v,m,E=Math.ceil(10/(h||5)),T="",S="";if(E<1&&(E=1),E>3&&(E=3),E>f.length-3&&(E=f.length-3),E>0){v=f[E],m=a.slice(0,f[0]);var y=0;for(c=f[0];c<v;c++)0===(u=a[c]||"").indexOf("#EXT-X-KEY:")&&(T=u),0===u.indexOf("#EXT-X-MAP:")&&(S=u),0===u.indexOf("#EXT-X-DISCONTINUITY")&&y++;for(c=0;c<m.length;c++)0===(u=m[c]||"").indexOf("#EXT-X-MEDIA-SEQUENCE:")&&(m[c]="#EXT-X-MEDIA-SEQUENCE:"+((parseInt(u.slice(22),10)||0)+E)),0===u.indexOf("#EXT-X-DISCONTINUITY-SEQUENCE:")&&(m[c]="#EXT-X-DISCONTINUITY-SEQUENCE:"+((parseInt(u.slice(30),10)||0)+y));T&&m.push(T),S&&m.push(S),a=m.concat(a.slice(v))}}if(!p){var I=-1,A=0;for(c=0;c<a.length;c++)0===(u=a[c]||"").indexOf("#EXT-X-START:")&&(I=c),0!==u.indexOf("#EXT-X-VERSION:")&&0!==u.indexOf("#EXT-X-TARGETDURATION:")&&0!==u.indexOf("#EXT-X-MEDIA-SEQUENCE:")&&0!==u.indexOf("#EXT-X-PLAYLIST-TYPE:")||(A=c);I>=0&&(a.splice(I,1),I<A&&A--),a.splice(A+1,0,"#EXT-X-START:TIME-OFFSET=-15")}}if(!p&&!g&&o&&o.isLive){var x,C,O,b,X,w=[],k=-1,U={};for(c=0;c<a.length;c++)(u=a[c]||"")&&"#"!==u.charAt(0)&&(Object.prototype.hasOwnProperty.call(U,u)||(U[u]=0),U[u]++,w.push(U[u]>1?u+"#"+U[u]:u)),0===u.indexOf("#EXT-X-MEDIA-SEQUENCE:")&&(k=c);if(w.length){var N=o||{};for(N.hlsSeqMap||(N.hlsSeqMap={},N.hlsSeqNext=k>=0&&parseInt(a[k].slice(22),10)||0),x=0;x<w.length;x++)C=w[x],Object.prototype.hasOwnProperty.call(N.hlsSeqMap,C)||(N.hlsSeqMap[C]=N.hlsSeqNext++);for(X in O=w[0],b=N.hlsSeqMap[O],k>=0?a[k]="#EXT-X-MEDIA-SEQUENCE:"+b:a.splice(1,0,"#EXT-X-MEDIA-SEQUENCE:"+b),N.hlsSeqMap)Object.prototype.hasOwnProperty.call(N.hlsSeqMap,X)&&N.hlsSeqMap[X]<b-60&&delete N.hlsSeqMap[X]}}return a.join("\n")}function forward(e,t,r,s){activeToken!==s&&(killActiveStreams(),activeToken=s);var n={};e.headers.range&&(n.Range=e.headers.range),e.headers["if-range"]&&(n["If-Range"]=e.headers["if-range"]),resolveHostIp(r,function(o){if(!t.finished){var a=mediaRequest(r,"HEAD"===e.method?"HEAD":"GET",n,o),i=a.secure,l=a.options;if(t.socket)try{t.socket.setNoDelay(!0)}catch(e){}var c={upstream:null,res:t,req:e,up:null};activeUpstreams.push(c),e.on("close",p),e.on("aborted",p),t.on("close",p),t.on("finish",p),t.on("error",p);var u=null,d=(i?https:http).request(l,function(n){if(c.up=n,n.socket)try{n.socket.setNoDelay(!0)}catch(e){}if(stats.reqs++,stats.lastStatus=n.statusCode||0,stats.lastAt=Date.now(),n.statusCode>=400&&stats.badStatus++,d.setTimeout(0),d.socket)try{d.socket.setTimeout(0)}catch(e){}if(!r._maskSni&&isCacheFlyHost(urlmod.parse(r.url||"").hostname,o)&&(403===n.statusCode||451===n.statusCode))return n.resume(),console.log("[proxy] CDN CacheFly respondió "+n.statusCode+", reintentando con SNI camuflado..."),r._maskSni=!0,r.resolvedIp="",p(),forward(e,t,r,s);var a=(n.headers["content-type"]||"").toLowerCase(),i="video/mp2t";-1!==a.indexOf("mp4")?i="video/mp4":(-1!==a.indexOf("mpegurl")||r.url&&-1!==r.url.indexOf(".m3u8"))&&(i="application/vnd.apple.mpegurl");var l="application/vnd.apple.mpegurl"===i,u={"Content-Type":i,"Accept-Ranges":n.headers["accept-ranges"]||"bytes","Access-Control-Allow-Origin":"*","Cache-Control":l?"no-cache, no-store":"private, max-age=120",Connection:"keep-alive"};if(n.headers["content-length"]&&(u["Content-Length"]=n.headers["content-length"]),n.headers["content-range"]&&(u["Content-Range"]=n.headers["content-range"]),"HEAD"===e.method)return t.writeHead(n.statusCode||200,u),t.end(),void n.resume();if(l){var h=[];return n.on("data",function(e){h.push(e)}),n.on("error",function(){p()}),void n.on("end",function(){var e=!r.manifestCount;r.manifestCount=(r.manifestCount||0)+1;var o=Buffer.concat(h).toString("utf8"),a=rewriteHlsManifest(o,s,r.url,r.isLive&&r.is247,e,r.hlsState||r);noteHls(String(o||"").replace(/^\uFEFF/,"").split(/\r?\n/),r.isLive&&r.is247,a),delete u["Content-Length"],delete u["Content-Range"],u["Content-Length"]=Buffer.byteLength(a);try{t.writeHead(n.statusCode||200,u),t.end(a)}catch(a){p()}})}t.writeHead(n.statusCode||200,u),n.on("error",function(){p()}),n.pipe(t)});if(c.upstream=d,d.socket)try{d.socket.setNoDelay(!0)}catch(e){}d.setTimeout(15e3,function(){if(stats.timeouts++,stats.lastError="tiempo agotado",u)return u(new Error("tiempo agotado"));try{d.abort()}catch(e){}p()}),u=function(n){if(stats.errors++,stats.lastError=String(n&&(n.code||n.message)||"error"),stats.lastAt=Date.now(),r&&r.url){var o=urlmod.parse(r.url).hostname,a=dnsx.cached(o);a&&a.ips&&a.ips.length>1&&(r.resolvedIp=dnsx.dial(o,a.ips))}if(!t.headersSent&&r&&!r._maskSni&&isCacheFlyHost(urlmod.parse(r.url||"").hostname,r.resolvedIp))return console.log("[proxy] upstream CacheFly falló ("+(n&&(n.code||n.message))+"), reintentando con SNI camuflado cachefly.net..."),r._maskSni=!0,r.resolvedIp="",p(),forward(e,t,r,s);if(!t.headersSent&&r&&!r._retriedProtocol&&/^https?:\/\//i.test(r.url||""))return r._retriedProtocol=!0,r._dnsRetry=!1,/^https:\/\//i.test(r.url)?(console.log("[proxy] upstream HTTPS falló ("+(n&&(n.code||n.message))+"), reintentando con HTTP compatible..."),r.url=r.url.replace(/^https:\/\//i,"http://"),r.resolvedIp="",p(),forward(e,t,r,s)):(console.log("[proxy] upstream HTTP falló ("+(n&&(n.code||n.message))+"), reintentando con HTTPS por posible bloqueo DPI..."),r.url=r.url.replace(/^http:\/\//i,"https://"),r.resolvedIp="",p(),forward(e,t,r,s));if(!t.headersSent&&r&&!r._dnsRetry&&r.url&&/^https?:\/\//i.test(r.url)){var i=urlmod.parse(r.url).hostname;if(i&&!dnsx.isIpv4(i))return r._dnsRetry=!0,dnsx.clearCache(i),r.resolvedIp="",console.log("[proxy] upstream falló en "+i+" ("+(n&&(n.code||n.message))+"), renovando DNS por DoH..."),p(),forward(e,t,r,s)}if(!t.headersSent&&r&&r.backupUrls&&r.backupIndex<r.backupUrls.length){var l=r.backupUrls[r.backupIndex++],c=l&&"string"==typeof l?l:l&&l.url;if(c)return console.log("[proxy] upstream falló ("+(n&&(n.code||n.message))+"), reintentando con CDN alternativa: "+c),r.url=c,l&&l.headers&&(r.headers=l.headers),r.resolvedIp="",r._retriedProtocol=!1,r._maskSni=!1,r._dnsRetry=!1,p(),forward(e,t,r,s)}if(t.headersSent)try{t.destroy()}catch(e){}else try{t.writeHead(502,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),t.end("upstream error")}catch(e){}p()},d.on("error",u),d.end()}function p(){var e;if(-1!==(e=activeUpstreams.indexOf(c))&&activeUpstreams.splice(e,1),c.up){try{c.up.unpipe()}catch(e){}try{"function"==typeof c.up.destroy&&c.up.destroy()}catch(e){}try{c.up.socket&&c.up.socket.destroy()}catch(e){}c.up=null}try{c.upstream&&c.upstream.abort()}catch(e){}try{c.upstream&&c.upstream.socket&&c.upstream.socket.destroy()}catch(e){}c.upstream=null,c.res=null,c.req=null}})}function noteSegBegin(e,t){var r=0;try{r=t&&t.socket&&t.socket.bytesWritten||0}catch(e){}var s={at:Date.now(),p:String(e||"").slice(-26),code:0,len:0,ms:0,err:""};for(stats.seg.push(s);stats.seg.length>12;)stats.seg.shift();return{rec:s,t0:s.at,bw0:r,res:t}}function noteSegEnd(e,t,r){if(e&&e.rec){e.rec.ms=Date.now()-e.t0,e.rec.code=t&&t.statusCode||e.rec.code||0;try{var s=t&&t.getHeader?t.getHeader("content-length"):0;e.rec.len=parseInt(s,10)||0}catch(e){}if(!e.rec.len)try{var n=t&&t.socket&&t.socket.bytesWritten||0;e.rec.len=n>e.bw0?n-e.bw0:0}catch(e){}e.rec.err=r?String(r).slice(0,24):""}}function handler(e,t){try{e.setTimeout(0)}catch(e){}try{t.setTimeout(0)}catch(e){}if("OPTIONS"===e.method)return t.writeHead(204,{"Access-Control-Allow-Origin":"*","Access-Control-Allow-Methods":"GET, HEAD, OPTIONS","Access-Control-Allow-Headers":"Range"}),void t.end();if("/media/abort"===e.url)return killActiveStreams(),activeToken=null,t.writeHead(200,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("aborted");var r=/^\/sub\/([a-f0-9]{24})\.srt$/.exec(e.url||"");if(r){var s=subtitleTokens[r[1]];return s?void sendSubtitle(e,t,s):(t.writeHead(410,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("expired"))}var n=/^\/hls\/([a-f0-9]{24})\/([A-Za-z0-9_-]+)$/.exec((e.url||"").split("?")[0]);if(n){var o=tokens[n[1]];if(!o)return t.writeHead(410,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("expired");var a=fromBase64Url(n[2]);if(!/^https?:\/\//i.test(a))return t.writeHead(400,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("invalid hls child");var i=urlmod.parse(a).hostname,l="";if(o.childIps||(o.childIps={}),o.childIps[i])l=o.childIps[i];else{var c=dnsx.cached(i);c&&c.ips&&c.ips.length&&(l=c.ips[0],o.childIps[i]=l)}var u=noteSegBegin(a,t);return t.on("finish",function(){noteSegEnd(u,t,"")}),t.on("close",function(){t.writableFinished||noteSegEnd(u,t,"cortado")}),void forward(e,t,{url:a,headers:o.headers,duration:0,resolvedIp:l,backupUrls:o.backupUrls,backupIndex:o.backupIndex,isLive:o.isLive,is247:o.is247,hlsState:o},n[1])}var d=/^\/media\/([a-f0-9]{24})(?:\/([^\?#]*))?(?:[?#].*)?$/.exec(e.url||"");if(!d)return t.writeHead(404,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("not found");var p=d[1],h=d[2]||"",f=tokens[p];if(!f)return t.writeHead(410,{"Content-Type":"text/plain","Access-Control-Allow-Origin":"*"}),void t.end("expired");-1!==f.url.indexOf(".m3u8")||-1===h.indexOf(".m3u8")?forward(e,t,f,p):sendVirtualHls(e,t,p,f)}function start(e){if(server&&port)return e(null,port);(server=http.createServer(handler)).timeout=0,"function"==typeof server.setTimeout&&server.setTimeout(0),server.on("error",function(t){e(t)}),server.listen(0,"127.0.0.1",function(){port=server.address().port,e(null,port)})}function baseUrl(){return port?"http://127.0.0.1:"+port:""}module.exports={start:start,add:add,addSubtitle:addSubtitle,baseUrl:baseUrl,port:function(){return port},killActiveStreams:killActiveStreams,stats:function(){return{reqs:stats.reqs,errors:stats.errors,timeouts:stats.timeouts,badStatus:stats.badStatus,lastError:stats.lastError,lastStatus:stats.lastStatus,lastAt:stats.lastAt,hls:stats.hls.slice(),seg:stats.seg.slice()}}};
+"use strict";
+
+/**
+ * Proxy HTTP/HLS/TS interno para JellyTV:
+ *  - Reenvío Range/HEAD con caché de transporte por host (HTTPS -> HTTP / SNI CacheFly / DoH / backup CDNs)
+ *  - Reescritura de manifiestos HLS con preservación de extensiones (.ts / .m3u8) y secuencia estable
+ *  - Soporte de túnel upstream (UPSTREAM_PROXY) y subtítulos con limpieza segura de sockets
+ */
+
+var http = require("http");
+var https = require("https");
+var crypto = require("crypto");
+var urlmod = require("url");
+var tsIndexer = require("./ts-indexer");
+var dnsx = require("./dnsx");
+var upstream = require("./upstream");
+
+var MAX_TOKENS = 2000;
+var MAX_SUBTITLES = 32;
+var HOST_PREF_TTL = 15 * 60 * 1000;
+var INITIAL_TIMEOUT_MS = 3000;
+var HLS_SEGMENT_SECONDS = 10;
+
+var tokens = {};
+var order = [];
+var subtitleTokens = {};
+var subtitleOrder = [];
+var server = null;
+var port = 0;
+var bindHost = "127.0.0.1";
+var publicHost = "127.0.0.1";
+
+var httpAgent = new http.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15000 });
+var httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 48, keepAliveMsecs: 15000, rejectUnauthorized: false });
+
+var activeToken = null;
+var activeUpstreams = [];
+var hostPrefs = {}; // hostname -> { forceHttp?: true, maskSni?: true, at: number }
+
+var stats = {
+  reqs: 0,
+  errors: 0,
+  timeouts: 0,
+  badStatus: 0,
+  lastError: "",
+  lastStatus: 0,
+  lastAt: 0,
+  hls: [],
+  seg: [],
+};
+
+function setHost(host) {
+  if (host && typeof host === "string") {
+    publicHost = host.trim() || "127.0.0.1";
+  }
+}
+
+function applyHostPref(entry) {
+  if (!entry || !entry.url || entry._prefApplied) return;
+  entry._prefApplied = true;
+  var hostname = urlmod.parse(entry.url).hostname;
+  if (!hostname) return;
+  var pref = hostPrefs[hostname];
+  if (!pref) return;
+  if (Date.now() - pref.at > HOST_PREF_TTL) {
+    delete hostPrefs[hostname];
+    return;
+  }
+  if (pref.forceHttp && /^https:\/\//i.test(entry.url)) {
+    entry.url = entry.url.replace(/^https:\/\//i, "http://");
+    entry._retriedProtocol = true;
+    entry._triedMaskSni = true;
+    entry._maskSni = false;
+  } else if (pref.maskSni && /^https:\/\//i.test(entry.url) && !entry._triedMaskSni) {
+    entry._maskSni = true;
+    entry._triedMaskSni = true;
+  }
+}
+
+function rememberHostPref(entry) {
+  if (!entry || !entry.url) return;
+  var hostname = urlmod.parse(entry.url).hostname;
+  if (!hostname) return;
+  if (entry._retriedProtocol && /^http:\/\//i.test(entry.url)) {
+    hostPrefs[hostname] = { forceHttp: true, at: Date.now() };
+  } else if (entry._maskSni) {
+    hostPrefs[hostname] = { maskSni: true, at: Date.now() };
+  }
+  var keys = Object.keys(hostPrefs);
+  if (keys.length > 200) delete hostPrefs[keys[0]];
+}
+
+function destroyConnection(conn) {
+  if (!conn) return;
+  if (conn.up) {
+    try { conn.up.unpipe(); } catch (e) {}
+    try { if (typeof conn.up.destroy === "function") conn.up.destroy(); } catch (e) {}
+    try { if (conn.up.socket) conn.up.socket.destroy(); } catch (e) {}
+    conn.up = null;
+  }
+  try { if (conn.upstream) conn.upstream.abort(); } catch (e) {}
+  try { if (conn.upstream && conn.upstream.socket) conn.upstream.socket.destroy(); } catch (e) {}
+  try { if (conn.res && !conn.res.finished) conn.res.destroy(); } catch (e) {}
+  conn.upstream = null;
+  conn.res = null;
+  conn.req = null;
+}
+
+function killActiveStreams() {
+  while (activeUpstreams.length > 0) {
+    destroyConnection(activeUpstreams.shift());
+  }
+}
+
+function remember(tok, entry) {
+  tokens[tok] = entry;
+  order.push(tok);
+  while (order.length > MAX_TOKENS) {
+    var old = order.shift();
+    if (old) delete tokens[old];
+  }
+}
+
+function isCacheFlyIp(ip) {
+  return !!ip && (/^66\.225\./.test(ip) || /^205\.234\./.test(ip) || /^167\.99\./.test(ip));
+}
+
+function isCacheFlyHost(host, ip) {
+  return !!isCacheFlyIp(ip) || /swzablvpm|kyalbhxgw|m3x8o50te|qnrgmzpcw|faolmbghu/i.test(String(host || ""));
+}
+
+function resolveHostIp(entry, cb) {
+  if (!entry) return cb("");
+  if (entry.resolvedIp && dnsx.isIpv4(entry.resolvedIp)) return cb(entry.resolvedIp);
+  var host = urlmod.parse(entry.url || "").hostname;
+  if (!host || dnsx.isIpv4(host)) {
+    entry.resolvedIp = host || "";
+    return cb(entry.resolvedIp);
+  }
+  var cached = dnsx.cached(host);
+  if (cached && cached.ips && cached.ips.length) {
+    entry.resolvedIp = dnsx.dial(host, cached.ips);
+    return cb(entry.resolvedIp);
+  }
+  dnsx.resolve(host, function (err, res) {
+    entry.resolvedIp = !err && res && res.ips && res.ips.length ? dnsx.dial(host, res.ips) : host;
+    cb(entry.resolvedIp);
+  });
+}
+
+function normalizeBackups(list) {
+  var out = [];
+  if (!Array.isArray(list)) return out;
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (!item) continue;
+    if (typeof item === "string") out.push({ url: item, headers: null });
+    else if (item.url) out.push({ url: item.url, headers: item.headers || null });
+  }
+  return out;
+}
+
+function add(url, headers, duration, resolvedIp, backupUrls, isLive, is247) {
+  var tok = crypto.randomBytes(12).toString("hex");
+  var entry = {
+    url: url,
+    backupUrls: normalizeBackups(backupUrls),
+    backupIndex: 0,
+    headers: headers || {},
+    duration: Number(duration) || 0,
+    contentLength: 0,
+    lengthWaiters: null,
+    resolvedIp: resolvedIp || "",
+    isLive: !!isLive,
+    is247: !!is247,
+    manifestCount: 0,
+    at: Date.now(),
+  };
+  remember(tok, entry);
+  var parsed = urlmod.parse(url || "");
+  if (parsed.hostname && !dnsx.isIpv4(parsed.hostname) && !entry.resolvedIp) {
+    var cached = dnsx.cached(parsed.hostname);
+    if (cached && cached.ips && cached.ips.length) {
+      entry.resolvedIp = dnsx.dial(parsed.hostname, cached.ips);
+    }
+    dnsx.resolve(parsed.hostname, function (err, res) {
+      if (!err && res && res.ips && res.ips.length) {
+        entry.resolvedIp = dnsx.dial(parsed.hostname, res.ips);
+      }
+    });
+  }
+  return tok;
+}
+
+function addSubtitle(url) {
+  var tok = crypto.randomBytes(12).toString("hex");
+  subtitleTokens[tok] = { url: url, at: Date.now() };
+  subtitleOrder.push(tok);
+  while (subtitleOrder.length > MAX_SUBTITLES) {
+    var old = subtitleOrder.shift();
+    if (old) delete subtitleTokens[old];
+  }
+  return baseUrl() + "/sub/" + tok + ".srt";
+}
+
+function sendSubtitle(req, res, entry) {
+  resolveHostIp(entry, function (ip) {
+    var parsed = urlmod.parse(entry.url || "");
+    var secure = parsed.protocol === "https:";
+    var host = parsed.hostname;
+    var targetIp = ip || host;
+    var defPort = secure ? 443 : 80;
+    var p = parsed.port || defPort;
+    var opts = {
+      hostname: targetIp,
+      host: targetIp,
+      servername: host,
+      rejectUnauthorized: false,
+      port: p,
+      path: parsed.path,
+      method: "GET",
+      headers: {
+        "User-Agent": "Ranger/4.9.4-17294ac0",
+        Accept: "*/*",
+        Host: parsed.host || host + (p !== defPort ? ":" + p : ""),
+      },
+      agent: upstream.agentFor(secure, targetIp, p) || (secure ? httpsAgent : httpAgent),
+    };
+    var failed = false;
+    var uReq = (secure ? https : http).request(opts, function (uRes) {
+      var chunks = [];
+      uRes.on("data", function (c) { chunks.push(c); });
+      uRes.on("end", function () {
+        if (failed) return;
+        var body = Buffer.concat(chunks);
+        var ok = uRes.statusCode >= 200 && uRes.statusCode < 300;
+        if (!res.headersSent && !res.finished) {
+          res.writeHead(ok ? 200 : 502, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Length": body.length,
+            "Access-Control-Allow-Origin": "*",
+            "Cache-Control": "private, max-age=300",
+          });
+          res.end(body);
+        }
+      });
+    });
+    uReq.setTimeout(20000, function () {
+      try { uReq.abort(); } catch (e) {}
+    });
+    uReq.on("error", function () {
+      if (failed) return;
+      failed = true;
+      try {
+        if (!res.headersSent && !res.finished) {
+          res.writeHead(502, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+          res.end("subtitle upstream error");
+        }
+      } catch (e) {}
+    });
+    uReq.end();
+  });
+}
+
+function mediaRequest(entry, method, extraHeaders, ip) {
+  var parsed = urlmod.parse(entry.url || "");
+  var host = parsed.hostname;
+  var targetIp = ip || entry.resolvedIp;
+  if (!targetIp && host) {
+    var cached = dnsx.cached(host);
+    if (cached && cached.ips && cached.ips.length) {
+      targetIp = dnsx.dial(host, cached.ips);
+      entry.resolvedIp = targetIp;
+    }
+  }
+  if (!targetIp) targetIp = host;
+  var secure = parsed.protocol === "https:";
+  var maskSni = !!(entry._maskSni && isCacheFlyHost(host, targetIp));
+  if (maskSni) secure = true;
+
+  var hdrs = {};
+  for (var k in entry.headers) {
+    if (Object.prototype.hasOwnProperty.call(entry.headers, k)) hdrs[k] = entry.headers[k];
+  }
+  for (var ek in extraHeaders || {}) {
+    if (Object.prototype.hasOwnProperty.call(extraHeaders, ek)) hdrs[ek] = extraHeaders[ek];
+  }
+  var defPort = secure ? 443 : 80;
+  var p = maskSni && parsed.port === "80" ? 443 : (parsed.port || defPort);
+  hdrs.Host = parsed.host || host + (p !== defPort ? ":" + p : "");
+  var ag = upstream.agentFor(secure, targetIp, p) || (secure ? httpsAgent : httpAgent);
+  return {
+    secure: secure,
+    options: {
+      hostname: targetIp,
+      host: targetIp,
+      servername: maskSni ? "cachefly.net" : host,
+      rejectUnauthorized: false,
+      port: p,
+      path: parsed.path,
+      method: method,
+      headers: hdrs,
+      agent: ag,
+    },
+  };
+}
+
+function sourceLength(entry, cb) {
+  if (entry.contentLength > 0) return cb(null, entry.contentLength);
+  if (entry.lengthWaiters) {
+    entry.lengthWaiters.push(cb);
+    return;
+  }
+  entry.lengthWaiters = [cb];
+  resolveHostIp(entry, function (ip) {
+    var reqInfo = mediaRequest(entry, "GET", { Range: "bytes=0-0" }, ip);
+    var uReq = (reqInfo.secure ? https : http).request(reqInfo.options, function (uRes) {
+      var m = /\/(\d+)$/.exec(String(uRes.headers["content-range"] || ""));
+      var len = m ? parseInt(m[1], 10) : parseInt(uRes.headers["content-length"], 10);
+      uRes.resume();
+      var waiters = entry.lengthWaiters || [];
+      entry.lengthWaiters = null;
+      if (len > 0) entry.contentLength = len;
+      for (var i = 0; i < waiters.length; i++) {
+        waiters[i](len > 0 ? null : new Error("el CDN no informó el tamaño"), len);
+      }
+    });
+    uReq.setTimeout(15000, function () { try { uReq.abort(); } catch (e) {} });
+    uReq.on("error", function (err) {
+      var waiters = entry.lengthWaiters || [];
+      entry.lengthWaiters = null;
+      for (var i = 0; i < waiters.length; i++) waiters[i](err);
+    });
+    uReq.end();
+  });
+}
+
+function readRange(entry, start, end, cb) {
+  resolveHostIp(entry, function (ip) {
+    var reqInfo = mediaRequest(entry, "GET", { Range: "bytes=" + start + "-" + end }, ip);
+    var uReq = (reqInfo.secure ? https : http).request(reqInfo.options, function (uRes) {
+      var chunks = [];
+      uRes.on("data", function (c) { chunks.push(c); });
+      uRes.on("end", function () {
+        cb(uRes.statusCode >= 200 && uRes.statusCode < 300 ? null : new Error("rango rechazado"), Buffer.concat(chunks));
+      });
+    });
+    uReq.setTimeout(25000, function () { try { uReq.abort(); } catch (e) {} });
+    uReq.on("error", function (err) { cb(err); });
+    uReq.end();
+  });
+}
+
+function sendVirtualHls(req, res, tok, entry) {
+  sourceLength(entry, function (err, len) {
+    if (err) {
+      res.writeHead(502, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+      return res.end("no se pudo crear el manifiesto HLS");
+    }
+    if (!entry.indexer) {
+      entry.indexer = tsIndexer.create(len, function (s, e, cb) { readRange(entry, s, e, cb); });
+      entry.indexer.start();
+    }
+    var idx = entry.indexer;
+    if (idx.segments.length || idx.complete) {
+      var lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:4",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-TARGETDURATION:" + HLS_SEGMENT_SECONDS,
+        "#EXT-X-MEDIA-SEQUENCE:0",
+      ];
+      for (var i = 0; i < idx.segments.length; i++) {
+        var seg = idx.segments[i];
+        lines.push("#EXTINF:" + seg.duration.toFixed(3) + ",");
+        lines.push("#EXT-X-BYTERANGE:" + (seg.end - seg.start + 1) + "@" + seg.start);
+        lines.push("stream.ts");
+      }
+      if (idx.complete) lines.push("#EXT-X-ENDLIST");
+      var body = lines.join("\n") + "\n";
+      res.writeHead(200, {
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Content-Length": Buffer.byteLength(body),
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": "no-store",
+      });
+      res.end(body);
+    } else {
+      idx.when(function () { sendVirtualHls(req, res, tok, entry); });
+    }
+  });
+}
+
+function base64Url(str) {
+  return Buffer.from(String(str), "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function fromBase64Url(str) {
+  var s = String(str).replace(/-/g, "+").replace(/_/g, "/");
+  while (s.length % 4) s += "=";
+  return Buffer.from(s, "base64").toString("utf8");
+}
+
+function hlsChildUrl(tok, parentUrl, childRef) {
+  if (!childRef || childRef.indexOf("data:") === 0) return childRef;
+  var ext = /\.ts(\?|$)/i.test(childRef) ? ".ts" : /\.m3u8(\?|$)/i.test(childRef) ? ".m3u8" : "";
+  return baseUrl() + "/hls/" + tok + "/" + base64Url(urlmod.resolve(parentUrl, childRef)) + ext;
+}
+
+function noteHls(inLines, is247, outText) {
+  var segs = 0, type = "LIVE", tgt = 0, ms = "", ended = 0, startTag = "";
+  for (var i = 0; i < inLines.length; i++) {
+    var line = inLines[i] || "";
+    if (line && line.charAt(0) !== "#") segs++;
+    else if (line.indexOf("#EXT-X-PLAYLIST-TYPE:") === 0) type = line.slice(22).trim();
+    else if (line.indexOf("#EXT-X-ENDLIST") === 0) ended = 1;
+    else if (line.indexOf("#EXT-X-MEDIA-SEQUENCE:") === 0) ms = line.slice(22).trim();
+    else if (line.indexOf("#EXT-X-START:") === 0) startTag = line.slice(13).trim();
+    else {
+      var tm = /^#EXT-X-TARGETDURATION:\s*([\d.]+)/.exec(line);
+      if (tm) tgt = parseFloat(tm[1]) || 0;
+    }
+  }
+  var outSegs = segs, outMs = ms;
+  if (outText) {
+    var oLines = String(outText).split(/\r?\n/);
+    outSegs = 0;
+    for (var j = 0; j < oLines.length; j++) {
+      if (oLines[j] && oLines[j].charAt(0) !== "#") outSegs++;
+      if ((oLines[j] || "").indexOf("#EXT-X-MEDIA-SEQUENCE:") === 0) outMs = oLines[j].slice(22).trim();
+    }
+  }
+  stats.hls.push({
+    at: Date.now(),
+    segs: segs,
+    out: outSegs,
+    type: String(type || "LIVE").slice(0, 8),
+    end: ended,
+    tgt: tgt,
+    ms: String(ms || "").slice(0, 14),
+    oms: String(outMs || "").slice(0, 14),
+    st: String(startTag || "").slice(0, 22),
+    l247: is247 ? 1 : 0,
+  });
+  while (stats.hls.length > 6) stats.hls.shift();
+}
+
+function rewriteHlsManifest(raw, tok, parentUrl, is247, isFirst, stateObj) {
+  var lines = String(raw || "").replace(/^\uFEFF/, "").split(/\r?\n/);
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i];
+    if (!line) continue;
+    if (line.charAt(0) !== "#") {
+      lines[i] = hlsChildUrl(tok, parentUrl, line);
+    } else if (line.indexOf("URI=") !== -1) {
+      lines[i] = line.replace(/URI=("|')([^"']+)\1/g, function (_, q, uri) {
+        return "URI=" + q + hlsChildUrl(tok, parentUrl, uri) + q;
+      });
+    }
+  }
+
+  var isVod = false, tgt = 0, extinfIdxs = [], isMaster = false;
+  for (var c = 0; c < lines.length; c++) {
+    var l = lines[c] || "";
+    if (l.indexOf("#EXT-X-PLAYLIST-TYPE:VOD") === 0 || l.indexOf("#EXT-X-ENDLIST") === 0) isVod = true;
+    if (l.indexOf("-STREAM-INF") !== -1 || l.indexOf("#EXT-X-MEDIA:") === 0) isMaster = true;
+    var m = /^#EXT-X-TARGETDURATION:\s*([\d.]+)/.exec(l);
+    if (m) tgt = parseFloat(m[1]) || 0;
+    if (l.indexOf("#EXTINF") === 0) extinfIdxs.push(c);
+  }
+
+  if (is247 && !isVod) {
+    if (extinfIdxs.length >= 5) {
+      var drop = Math.ceil(10 / (tgt || 5));
+      if (drop < 1) drop = 1;
+      if (drop > 3) drop = 3;
+      if (drop > extinfIdxs.length - 3) drop = extinfIdxs.length - 3;
+      if (drop > 0) {
+        var cutAt = extinfIdxs[drop];
+        var head = lines.slice(0, extinfIdxs[0]);
+        var lastKey = "", lastMap = "", discCount = 0;
+        for (c = extinfIdxs[0]; c < cutAt; c++) {
+          l = lines[c] || "";
+          if (l.indexOf("#EXT-X-KEY:") === 0) lastKey = l;
+          if (l.indexOf("#EXT-X-MAP:") === 0) lastMap = l;
+          if (l.indexOf("#EXT-X-DISCONTINUITY") === 0) discCount++;
+        }
+        for (c = 0; c < head.length; c++) {
+          l = head[c] || "";
+          if (l.indexOf("#EXT-X-MEDIA-SEQUENCE:") === 0) {
+            head[c] = "#EXT-X-MEDIA-SEQUENCE:" + ((parseInt(l.slice(22), 10) || 0) + drop);
+          }
+          if (l.indexOf("#EXT-X-DISCONTINUITY-SEQUENCE:") === 0) {
+            head[c] = "#EXT-X-DISCONTINUITY-SEQUENCE:" + ((parseInt(l.slice(30), 10) || 0) + discCount);
+          }
+        }
+        if (lastKey) head.push(lastKey);
+        if (lastMap) head.push(lastMap);
+        lines = head.concat(lines.slice(cutAt));
+      }
+    }
+    var existingStart = -1, insertAfter = 0;
+    for (c = 0; c < lines.length; c++) {
+      l = lines[c] || "";
+      if (l.indexOf("#EXT-X-START:") === 0) existingStart = c;
+      if (
+        l.indexOf("#EXT-X-VERSION:") === 0 ||
+        l.indexOf("#EXT-X-TARGETDURATION:") === 0 ||
+        l.indexOf("#EXT-X-MEDIA-SEQUENCE:") === 0 ||
+        l.indexOf("#EXT-X-PLAYLIST-TYPE:") === 0
+      ) {
+        insertAfter = c;
+      }
+    }
+    if (existingStart >= 0) {
+      lines.splice(existingStart, 1);
+      if (existingStart < insertAfter) insertAfter--;
+    }
+    lines.splice(insertAfter + 1, 0, "#EXT-X-START:TIME-OFFSET=-15");
+  }
+
+  if (!isVod && !isMaster && stateObj && stateObj.isLive) {
+    var segUrls = [], msIdx = -1, seen = {};
+    for (c = 0; c < lines.length; c++) {
+      l = lines[c] || "";
+      if (l && l.charAt(0) !== "#") {
+        if (!Object.prototype.hasOwnProperty.call(seen, l)) seen[l] = 0;
+        seen[l]++;
+        segUrls.push(seen[l] > 1 ? l + "#" + seen[l] : l);
+      }
+      if (l.indexOf("#EXT-X-MEDIA-SEQUENCE:") === 0) msIdx = c;
+    }
+    if (segUrls.length) {
+      if (!stateObj.hlsSeqMap) {
+        stateObj.hlsSeqMap = {};
+        stateObj.hlsSeqNext = (msIdx >= 0 && parseInt(lines[msIdx].slice(22), 10)) || 0;
+      }
+      for (var x = 0; x < segUrls.length; x++) {
+        var su = segUrls[x];
+        if (!Object.prototype.hasOwnProperty.call(stateObj.hlsSeqMap, su)) {
+          stateObj.hlsSeqMap[su] = stateObj.hlsSeqNext++;
+        }
+      }
+      var firstSeq = stateObj.hlsSeqMap[segUrls[0]];
+      if (msIdx >= 0) lines[msIdx] = "#EXT-X-MEDIA-SEQUENCE:" + firstSeq;
+      else lines.splice(1, 0, "#EXT-X-MEDIA-SEQUENCE:" + firstSeq);
+      for (var k in stateObj.hlsSeqMap) {
+        if (Object.prototype.hasOwnProperty.call(stateObj.hlsSeqMap, k) && stateObj.hlsSeqMap[k] < firstSeq - 60) {
+          delete stateObj.hlsSeqMap[k];
+        }
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function forward(req, res, entry, tok) {
+  activeToken = tok;
+  applyHostPref(entry);
+
+  var extraHeaders = {};
+  if (req.headers.range) extraHeaders.Range = req.headers.range;
+  if (req.headers["if-range"]) extraHeaders["If-Range"] = req.headers["if-range"];
+
+  resolveHostIp(entry, function (ip) {
+    if (res.finished) return;
+    var reqInfo = mediaRequest(entry, req.method === "HEAD" ? "HEAD" : "GET", extraHeaders, ip);
+    if (res.socket) {
+      try { res.socket.setNoDelay(true); } catch (e) {}
+    }
+
+    var conn = { upstream: null, res: res, req: req, up: null };
+    activeUpstreams.push(conn);
+
+    function cleanup() {
+      var idx = activeUpstreams.indexOf(conn);
+      if (idx !== -1) activeUpstreams.splice(idx, 1);
+      if (conn.up) {
+        try { conn.up.unpipe(); } catch (e) {}
+        try { if (typeof conn.up.destroy === "function") conn.up.destroy(); } catch (e) {}
+        try { if (conn.up.socket) conn.up.socket.destroy(); } catch (e) {}
+        conn.up = null;
+      }
+      try { if (conn.upstream) conn.upstream.abort(); } catch (e) {}
+      try { if (conn.upstream && conn.upstream.socket) conn.upstream.socket.destroy(); } catch (e) {}
+      conn.upstream = null;
+      conn.res = null;
+      conn.req = null;
+    }
+
+    req.on("close", cleanup);
+    req.on("aborted", cleanup);
+    res.on("close", cleanup);
+    res.on("finish", cleanup);
+    res.on("error", cleanup);
+
+    var errDone = false;
+    var onUpstreamError = null;
+    var uReq = (reqInfo.secure ? https : http).request(reqInfo.options, function (uRes) {
+      conn.up = uRes;
+      if (uRes.socket) {
+        try { uRes.socket.setNoDelay(true); } catch (e) {}
+      }
+      stats.reqs++;
+      stats.lastStatus = uRes.statusCode || 0;
+      stats.lastAt = Date.now();
+      if (uRes.statusCode >= 400) stats.badStatus++;
+      uReq.setTimeout(0);
+      if (uReq.socket) {
+        try { uReq.socket.setTimeout(0); } catch (e) {}
+      }
+      if (uRes.statusCode >= 200 && uRes.statusCode < 400) {
+        rememberHostPref(entry);
+      }
+
+      if (
+        !entry._triedMaskSni &&
+        !entry._maskSni &&
+        /^https:\/\//i.test(entry.url || "") &&
+        isCacheFlyHost(urlmod.parse(entry.url || "").hostname, ip) &&
+        (uRes.statusCode === 403 || uRes.statusCode === 451)
+      ) {
+        errDone = true;
+        uRes.resume();
+        console.log("[proxy] CDN CacheFly respondió " + uRes.statusCode + ", reintentando con SNI camuflado...");
+        entry._triedMaskSni = true;
+        entry._maskSni = true;
+        entry.resolvedIp = "";
+        cleanup();
+        return forward(req, res, entry, tok);
+      }
+
+      var ct = (uRes.headers["content-type"] || "").toLowerCase();
+      var outCt = "video/mp2t";
+      if (ct.indexOf("mp4") !== -1) outCt = "video/mp4";
+      else if (ct.indexOf("mpegurl") !== -1 || (entry.url && entry.url.indexOf(".m3u8") !== -1)) {
+        outCt = "application/vnd.apple.mpegurl";
+      }
+      var isM3u8 = outCt === "application/vnd.apple.mpegurl";
+      var outHeaders = {
+        "Content-Type": outCt,
+        "Accept-Ranges": uRes.headers["accept-ranges"] || "bytes",
+        "Access-Control-Allow-Origin": "*",
+        "Cache-Control": isM3u8 ? "no-cache, no-store" : "private, max-age=120",
+        Connection: "close",
+      };
+      if (uRes.headers["content-length"]) outHeaders["Content-Length"] = uRes.headers["content-length"];
+      if (uRes.headers["content-range"]) outHeaders["Content-Range"] = uRes.headers["content-range"];
+
+      if (req.method === "HEAD") {
+        if (!res.headersSent && !res.finished) {
+          res.writeHead(uRes.statusCode || 200, outHeaders);
+          res.end();
+        }
+        return uRes.resume();
+      }
+
+      if (isM3u8) {
+        var chunks = [];
+        uRes.on("data", function (c) { chunks.push(c); });
+        uRes.on("error", function () { cleanup(); });
+        uRes.on("end", function () {
+          var isFirst = !entry.manifestCount;
+          entry.manifestCount = (entry.manifestCount || 0) + 1;
+          var rawText = Buffer.concat(chunks).toString("utf8");
+          var rewritten = rewriteHlsManifest(rawText, tok, entry.url, entry.isLive && entry.is247, isFirst, entry.hlsState || entry);
+          noteHls(String(rawText || "").replace(/^\uFEFF/, "").split(/\r?\n/), entry.isLive && entry.is247, rewritten);
+          delete outHeaders["Content-Length"];
+          delete outHeaders["Content-Range"];
+          outHeaders["Content-Length"] = Buffer.byteLength(rewritten);
+          try {
+            if (!res.headersSent && !res.finished) {
+              res.writeHead(uRes.statusCode || 200, outHeaders);
+              res.end(rewritten);
+            }
+          } catch (e) {
+            cleanup();
+          }
+        });
+        return;
+      }
+
+      if (res.headersSent || res.finished) {
+        try { uRes.resume(); } catch (e) {}
+        return;
+      }
+      res.writeHead(uRes.statusCode || 200, outHeaders);
+      uRes.on("error", function () { cleanup(); });
+      uRes.pipe(res);
+    });
+
+    conn.upstream = uReq;
+    if (uReq.socket) {
+      try { uReq.socket.setNoDelay(true); } catch (e) {}
+    }
+
+    uReq.setTimeout(INITIAL_TIMEOUT_MS, function () {
+      if (errDone) return;
+      stats.timeouts++;
+      stats.lastError = "tiempo agotado";
+      if (onUpstreamError) return onUpstreamError(new Error("tiempo agotado"));
+      try { uReq.abort(); } catch (e) {}
+      cleanup();
+    });
+
+    onUpstreamError = function (err) {
+      if (errDone) return;
+      errDone = true;
+      stats.errors++;
+      stats.lastError = String((err && (err.code || err.message)) || "error");
+      stats.lastAt = Date.now();
+
+      if (entry && entry.url) {
+        var host = urlmod.parse(entry.url).hostname;
+        var cached = dnsx.cached(host);
+        if (cached && cached.ips && cached.ips.length > 1) {
+          entry.resolvedIp = dnsx.dial(host, cached.ips);
+        }
+      }
+
+      if (!res.headersSent && entry && !entry._retriedProtocol && /^https?:\/\//i.test(entry.url || "")) {
+        entry._retriedProtocol = true;
+        entry._dnsRetry = false;
+        if (/^https:\/\//i.test(entry.url)) {
+          console.log("[proxy] upstream HTTPS falló (" + (err && (err.code || err.message)) + "), reintentando con HTTP compatible...");
+          entry.url = entry.url.replace(/^https:\/\//i, "http://");
+          entry._maskSni = false;
+          entry.resolvedIp = "";
+          cleanup();
+          return forward(req, res, entry, tok);
+        }
+        console.log("[proxy] upstream HTTP falló (" + (err && (err.code || err.message)) + "), reintentando con HTTPS por posible bloqueo DPI...");
+        entry.url = entry.url.replace(/^http:\/\//i, "https://");
+        entry.resolvedIp = "";
+        cleanup();
+        return forward(req, res, entry, tok);
+      }
+
+      if (
+        !res.headersSent &&
+        entry &&
+        !entry._triedMaskSni &&
+        !entry._maskSni &&
+        isCacheFlyHost(urlmod.parse(entry.url || "").hostname, entry.resolvedIp)
+      ) {
+        console.log("[proxy] upstream CacheFly falló (" + (err && (err.code || err.message)) + "), reintentando con SNI camuflado cachefly.net...");
+        entry._triedMaskSni = true;
+        entry._maskSni = true;
+        entry.url = entry.url.replace(/^http:\/\//i, "https://");
+        entry.resolvedIp = "";
+        cleanup();
+        return forward(req, res, entry, tok);
+      }
+
+      if (!res.headersSent && entry && !entry._dnsRetry && entry.url && /^https?:\/\//i.test(entry.url)) {
+        var h2 = urlmod.parse(entry.url).hostname;
+        if (h2 && !dnsx.isIpv4(h2)) {
+          entry._dnsRetry = true;
+          dnsx.clearCache(h2);
+          entry.resolvedIp = "";
+          console.log("[proxy] upstream falló en " + h2 + " (" + (err && (err.code || err.message)) + "), renovando DNS por DoH...");
+          cleanup();
+          return forward(req, res, entry, tok);
+        }
+      }
+
+      if (!res.headersSent && entry && entry.backupUrls && entry.backupIndex < entry.backupUrls.length) {
+        var nextBackup = entry.backupUrls[entry.backupIndex++];
+        var nextUrl = nextBackup && typeof nextBackup === "string" ? nextBackup : (nextBackup && nextBackup.url);
+        if (nextUrl) {
+          console.log("[proxy] upstream falló (" + (err && (err.code || err.message)) + "), reintentando con CDN alternativa: " + nextUrl);
+          entry.url = nextUrl;
+          if (nextBackup && nextBackup.headers) entry.headers = nextBackup.headers;
+          entry.resolvedIp = "";
+          entry._retriedProtocol = false;
+          entry._triedMaskSni = false;
+          entry._maskSni = false;
+          entry._prefApplied = false;
+          entry._dnsRetry = false;
+          cleanup();
+          return forward(req, res, entry, tok);
+        }
+      }
+
+      if (res.headersSent) {
+        try { res.destroy(); } catch (e) {}
+      } else {
+        try {
+          res.writeHead(502, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+          res.end("upstream error");
+        } catch (e) {}
+      }
+      cleanup();
+    };
+
+    uReq.on("error", onUpstreamError);
+    uReq.end();
+  });
+}
+
+function noteSegBegin(segUrl, res) {
+  var bw0 = 0;
+  try { bw0 = (res && res.socket && res.socket.bytesWritten) || 0; } catch (e) {}
+  var rec = { at: Date.now(), p: String(segUrl || "").slice(-26), code: 0, len: 0, ms: 0, err: "" };
+  stats.seg.push(rec);
+  while (stats.seg.length > 12) stats.seg.shift();
+  return { rec: rec, t0: rec.at, bw0: bw0, res: res };
+}
+
+function noteSegEnd(ctx, res, errTxt) {
+  if (!ctx || !ctx.rec) return;
+  ctx.rec.ms = Date.now() - ctx.t0;
+  ctx.rec.code = (res && res.statusCode) || ctx.rec.code || 0;
+  try {
+    var cl = res && res.getHeader ? res.getHeader("content-length") : 0;
+    ctx.rec.len = parseInt(cl, 10) || 0;
+  } catch (e) {}
+  if (!ctx.rec.len) {
+    try {
+      var bw = (res && res.socket && res.socket.bytesWritten) || 0;
+      ctx.rec.len = bw > ctx.bw0 ? bw - ctx.bw0 : 0;
+    } catch (e) {}
+  }
+  ctx.rec.err = errTxt ? String(errTxt).slice(0, 24) : "";
+}
+
+function handler(req, res) {
+  try { req.setTimeout(0); } catch (e) {}
+  try { res.setTimeout(0); } catch (e) {}
+
+  if (req.method === "OPTIONS") {
+    res.writeHead(204, {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+      "Access-Control-Allow-Headers": "Range",
+    });
+    return res.end();
+  }
+
+  if (req.url === "/media/abort") {
+    killActiveStreams();
+    activeToken = null;
+    res.writeHead(200, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+    return res.end("aborted");
+  }
+
+  var subM = /^\/sub\/([a-f0-9]{24})\.srt$/.exec(req.url || "");
+  if (subM) {
+    var subEntry = subtitleTokens[subM[1]];
+    if (!subEntry) {
+      res.writeHead(410, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+      return res.end("expired");
+    }
+    return sendSubtitle(req, res, subEntry);
+  }
+
+  var hlsM = /^\/hls\/([a-f0-9]{24})\/([A-Za-z0-9_-]+?)(?:\.(?:ts|m3u8))?$/.exec((req.url || "").split("?")[0]);
+  if (hlsM) {
+    var parent = tokens[hlsM[1]];
+    if (!parent) {
+      res.writeHead(410, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+      return res.end("expired");
+    }
+    var childUrl = fromBase64Url(hlsM[2]);
+    if (!/^https?:\/\//i.test(childUrl)) {
+      res.writeHead(400, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+      return res.end("invalid hls child");
+    }
+    var childHost = urlmod.parse(childUrl).hostname;
+    var childIp = "";
+    if (!parent.childIps) parent.childIps = {};
+    if (parent.childIps[childHost]) {
+      childIp = parent.childIps[childHost];
+    } else {
+      var cached = dnsx.cached(childHost);
+      if (cached && cached.ips && cached.ips.length) {
+        childIp = cached.ips[0];
+        parent.childIps[childHost] = childIp;
+      }
+    }
+    var segCtx = noteSegBegin(childUrl, res);
+    res.on("finish", function () { noteSegEnd(segCtx, res, ""); });
+    res.on("close", function () { if (!res.writableFinished) noteSegEnd(segCtx, res, "cortado"); });
+    return forward(req, res, {
+      url: childUrl,
+      headers: parent.headers,
+      duration: 0,
+      resolvedIp: childIp,
+      backupUrls: parent.backupUrls,
+      backupIndex: parent.backupIndex,
+      isLive: parent.isLive,
+      is247: parent.is247,
+      hlsState: parent,
+    }, hlsM[1]);
+  }
+
+  var medM = /^\/media\/([a-f0-9]{24})(?:\/([^\?#]*))?(?:[?#].*)?$/.exec(req.url || "");
+  if (!medM) {
+    res.writeHead(404, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+    return res.end("not found");
+  }
+  var tok = medM[1];
+  var suffix = medM[2] || "";
+  var entry = tokens[tok];
+  if (!entry) {
+    res.writeHead(410, { "Content-Type": "text/plain", "Access-Control-Allow-Origin": "*" });
+    return res.end("expired");
+  }
+  if (entry.url.indexOf(".m3u8") !== -1 || suffix.indexOf(".m3u8") === -1) {
+    return forward(req, res, entry, tok);
+  }
+  return sendVirtualHls(req, res, tok, entry);
+}
+
+function start(cb) {
+  if (server && port) return cb(null, port);
+  server = http.createServer(handler);
+  server.timeout = 0;
+  if (typeof server.setTimeout === "function") server.setTimeout(0);
+  server.on("error", function (err) { cb(err); });
+  server.listen(0, bindHost, function () {
+    port = server.address().port;
+    cb(null, port);
+  });
+}
+
+function baseUrl() {
+  return port ? "http://" + publicHost + ":" + port : "";
+}
+
+module.exports = {
+  start: start,
+  setHost: setHost,
+  add: add,
+  addSubtitle: addSubtitle,
+  baseUrl: baseUrl,
+  port: function () { return port; },
+  killActiveStreams: killActiveStreams,
+  applyHostPref: applyHostPref,
+  rememberHostPref: rememberHostPref,
+  stats: function () {
+    return {
+      reqs: stats.reqs,
+      errors: stats.errors,
+      timeouts: stats.timeouts,
+      badStatus: stats.badStatus,
+      lastError: stats.lastError,
+      lastStatus: stats.lastStatus,
+      lastAt: stats.lastAt,
+      hls: stats.hls.slice(),
+      seg: stats.seg.slice(),
+    };
+  },
+};

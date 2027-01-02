@@ -32,6 +32,15 @@ cmd_start() {
   fuser -k "${WEB_PORT}/tcp" 2>/dev/null || true
   rm -f /tmp/xuper-standalone.pid
 
+  # Rotar log si supera 10 MB para evitar crecimiento infinito
+  if [[ -f "$LOG_FILE" ]]; then
+    local log_size
+    log_size="$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)"
+    if (( log_size > 10485760 )); then
+      mv -f "$LOG_FILE" "${LOG_FILE}.1" 2>/dev/null || true
+    fi
+  fi
+
   echo "[*] Iniciando JellyTV Plataforma Web..."
   cd "$DIR"
   setsid node "$DIR/standalone-server.js" </dev/null >"$LOG_FILE" 2>&1 &

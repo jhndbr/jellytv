@@ -49,11 +49,11 @@
           <span class="md-rail-label">Películas</span>
         </button>
         <button type="button" class="md-rail-item" data-view="series" title="Series">
-          <span class="md-rail-indicator"><span class="ms">live_tv</span></span>
+          <span class="md-rail-indicator"><span class="ms">tv</span></span>
           <span class="md-rail-label">Series</span>
         </button>
         <button type="button" class="md-rail-item" data-view="livetv" title="TV en Vivo">
-          <span class="md-rail-indicator"><span class="ms">tv</span></span>
+          <span class="md-rail-indicator"><span class="ms">live_tv</span></span>
           <span class="md-rail-label">TV en Vivo</span>
         </button>
         <button type="button" class="md-rail-item" data-view="anime" title="Anime">
@@ -85,7 +85,7 @@
         <div class="md-topbar-mobile-brand">
           <button type="button" class="md-brand" id="brand-btn-mobile" title="Ir al inicio">
             <span class="md-brand-mark">
-              <span class="ms filled">play_arrow</span>
+              <img src="/icons/brand-icon.png" alt="JellyTV">
             </span>
             <span class="md-brand-name">Jelly<span>TV</span></span>
           </button>
@@ -118,7 +118,7 @@
       <!-- Mobile Secondary Category & Unified Filter Ribbon -->
       <div class="md-mobile-subnav" id="mobile-subnav" aria-label="Secciones y filtros">
         <button type="button" class="md-filter-chip md-filter-toggle" data-action="filters"><span class="ms">tune</span>Filtros</button>
-        <button type="button" class="md-filter-chip" data-view="livetv"><span class="ms">tv</span>TV en Vivo</button>
+        <button type="button" class="md-filter-chip" data-view="livetv"><span class="ms">live_tv</span>TV en Vivo</button>
         <button type="button" class="md-filter-chip" data-view="anime"><span class="ms">animation</span>Anime</button>
         <button type="button" class="md-filter-chip" data-view="kids"><span class="ms">child_care</span>Infantil</button>
         <button type="button" class="md-filter-chip" data-view="explore"><span class="ms">explore</span>Explorar A–Z</button>
@@ -159,7 +159,7 @@
       <span>Películas</span>
     </button>
     <button type="button" class="md-bottom-item" data-view="series">
-      <span class="md-bottom-pill"><span class="ms">live_tv</span></span>
+      <span class="md-bottom-pill"><span class="ms">tv</span></span>
       <span>Series</span>
     </button>
     <button type="button" class="md-bottom-item" data-view="mylist">
@@ -461,7 +461,9 @@
 
         <div class="cast-dock-controls">
           <div class="dock-vol-wrap">
-            <span class="ms dock-vol-icon">volume_up</span>
+            <button type="button" class="md-icon-btn md-icon-sm" id="dock-mute-btn" title="Silenciar TV" aria-label="Silenciar TV">
+              <span class="ms dock-vol-icon" id="dock-vol-icon">volume_up</span>
+            </button>
             <input id="dock-vol" type="range" min="0" max="1" step="0.05" value="1" class="md-slider md-vol-slider" title="Volumen TV" aria-label="Volumen TV">
           </div>
         </div>

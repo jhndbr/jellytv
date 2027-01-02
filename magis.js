@@ -7,6 +7,7 @@ var crypto = require("crypto"),
   path = require("path"),
   dnsx = require("./dnsx"),
   upstream = require("./upstream"),
+  proxyRescue = require("./proxy-rescue"),
   moviezone = (function () {
     try {
       return require("./moviezone");
@@ -339,14 +340,15 @@ function hostOrder() {
     HOSTS[r] !== preferredHost && e.push(HOSTS[r]);
   return e;
 }
-function post(e, r, t) {
+function post(e, r, t, opts) {
+  opts = opts || {};
   var n;
   try {
     n = encryptBody(JSON.stringify(r));
   } catch (r) {
     return t(new Error(e + ": error cifrando cuerpo: " + r.message));
   }
-  var s = hostOrder(),
+  var s = opts.proxyUrl ? hostOrder().slice(0, 2) : hostOrder(),
     a = 0,
     o = 0,
     i = !1,
@@ -402,7 +404,9 @@ function post(e, r, t) {
         rejectUnauthorized: !1,
         protocol: a ? "http:" : "https:",
         port: a ? 80 : 443,
-        agent: upstream.agentFor(!a, r, a ? 80 : 443),
+        agent: opts.proxyUrl
+          ? upstream.agentForProxy(opts.proxyUrl, !a, r, a ? 80 : 443, opts.proxyTimeoutMs || 8000)
+          : upstream.agentFor(!a, r, a ? 80 : 443),
         path: "/api/portalCore/" + e,
         method: "POST",
         /* El portal SIEMPRE se resuelve por DoH: nunca se usa la respuesta del
@@ -738,7 +742,7 @@ function call(e, r, t, n) {
           clearStoredSession();
         }
         n(a, o);
-      });
+      }, t.proxyUrl ? { proxyUrl: t.proxyUrl, proxyTimeoutMs: t.proxyTimeoutMs } : null);
     }, t.urgent));
 }
 function sessionErrorWithHint(original) {
@@ -826,9 +830,8 @@ function loadStoredSession() {
     if (!f || !f.userId || !f.userToken || !f.at) return !1;
     var age = Date.now() - Number(f.at);
     if (age < 0) return !1;
-    if (!f.manual) {
-      var maxAge = f.usesSeed ? SEED_SESSION_MAX_AGE_MS : SESSION_FILE_MS;
-      if (age > maxAge) return !1;
+    if (!f.manual && f.usesSeed) {
+      if (age > SEED_SESSION_MAX_AGE_MS) return !1;
     }
     var seed = null;
     if (f.usesSeed) {
@@ -1634,72 +1637,152 @@ function ensureSession(e) {
   e = e || function () {};
   var r = Date.now();
   if (session.ready && session.userId && session.userToken) {
-    if (session.manual || !session.at || r - session.at < SESSION_MAX_AGE_MS)
+    /* Las sesiones propias de dispositivo (!usesSeed && !isShared) y manuales
+       se conservan hasta que el portal las rechace (aaa100027/aaa100028),
+       evitando re-activar innecesariamente cada 6 horas. */
+    if (
+      session.manual ||
+      (!session.usesSeed && !session.isShared) ||
+      !session.at ||
+      r - session.at < SESSION_MAX_AGE_MS
+    )
       return e(null, session);
     (console.log(
-      "[magis] sesión superó 6 horas en memoria. Renovando sesión preventiva..."
+      "[magis] sesión compartida/semilla superó 6 horas en memoria. Renovando..."
     ),
       (session.ready = !1));
   }
-  if ((sessionWaiters.push(e), !sessionStarting)) {
-    ((sessionStarting = !0), (session.ready = !1));
+  function runActiveOnly(snTok, sn, proxyUrl, done) {
+    var reqOpts = { baseFields: !1, urgent: !0 };
+    if (proxyUrl) {
+      reqOpts.proxyUrl = proxyUrl;
+      reqOpts.proxyTimeoutMs = 6000;
+    }
+    call(
+      "v8/active",
+      {
+        sn: String(sn).toLowerCase(),
+        snToken: snTok,
+        authVersion: "",
+        authCode: "",
+        preCode: "",
+        macAddr: FIXED_MAC,
+        reserve1: "",
+        openNum: 4,
+        channel: "default",
+        matadata: "",
+        signdata: "",
+      },
+      reqOpts,
+      function (aErr, aRes) {
+        if (session.manual) return done(null, session);
+        if (aErr) {
+          aErr._actLabel = "v8/active";
+          return done(aErr);
+        }
+        var uid = trim(aRes && aRes.userId);
+        var utok = trim(aRes && aRes.userToken);
+        if (!utok) return done(new Error("el portal no activó el dispositivo"));
+        sessionActTries = 0;
+        session.snToken = snTok;
+        session.sn = String(sn).toLowerCase();
+        session.userId = uid;
+        session.userToken = utok;
+        session.ready = !0;
+        session.seed = null;
+        session.usesSeed = !1;
+        session.isShared = !1;
+        session.at = Date.now();
+        session.lastError = "";
+        saveStoredSession();
+        done(null, session);
+      }
+    );
+  }
+  function runDeviceActivation(proxyUrl, done) {
     var t,
       n = {};
     for (t in FINGERPRINT_FIXED)
       Object.prototype.hasOwnProperty.call(FINGERPRINT_FIXED, t) &&
         (n[t] = FINGERPRINT_FIXED[t]);
-    ((n.androidId = randomHex(8)),
-      (n.cpuId = randomHex(8)),
-      (n.serialNumber = randomHex(8)),
-      (n.etheMac = randomHex(6).replace(/(..)(?=.)/g, "$1:")),
-      (n.gatewayMac = randomHex(6).replace(/(..)(?=.)/g, "$1:")),
-      (n.wifiMac = randomHex(6).replace(/(..)(?=.)/g, "$1:")),
-      call("v3/snToken", n, { baseFields: !1, urgent: !0 }, function (e, r) {
-        if (session.manual) return s(null, session);
-        if (e) return retryActivation(e, "v3/snToken");
-        var t = trim(r && r.snToken);
-        if (!t) return a(new Error("el portal no devolvió snToken"));
-        var n = r && trim(r.sn);
-        (n ||
-          (n = crypto
-            .createHash("md5")
-            .update(t + SNTOKEN_SALT)
-            .digest("hex")),
-          (session.snToken = t),
-          (session.sn = String(n).toLowerCase()),
-          call(
-            "v8/active",
-            {
-              snToken: t,
-              authVersion: "",
-              authCode: "",
-              preCode: "",
-              macAddr: FIXED_MAC,
-              reserve1: "",
-              openNum: 4,
-              channel: "default",
-              matadata: "",
-              signdata: "",
-            },
-            { baseFields: !1, urgent: !0 },
-            function (e, r) {
-              if (session.manual) return s(null, session);
-              if (e) return retryActivation(e, "v8/active");
-              sessionActTries = 0;
-              session.userId = trim(r && r.userId);
-              session.userToken = trim(r && r.userToken);
-              if (!session.userToken)
-                return a(new Error("el portal no activó el dispositivo"));
-              ((session.ready = !0),
-                (session.seed = null),
-                (session.usesSeed = !1),
-                (session.at = Date.now()),
-                (session.lastError = ""),
-                saveStoredSession(),
-                s(null, session));
+    n.androidId = randomHex(8);
+    n.cpuId = randomHex(8);
+    n.serialNumber = randomHex(8);
+    n.etheMac = randomHex(6).replace(/(..)(?=.)/g, "$1:");
+    n.gatewayMac = randomHex(6).replace(/(..)(?=.)/g, "$1:");
+    n.wifiMac = randomHex(6).replace(/(..)(?=.)/g, "$1:");
+    var reqOpts = { baseFields: !1, urgent: !0 };
+    if (proxyUrl) {
+      reqOpts.proxyUrl = proxyUrl;
+      reqOpts.proxyTimeoutMs = 6000;
+    }
+    call("v3/snToken", n, reqOpts, function (err, res) {
+      if (session.manual) return done(null, session);
+      if (err) {
+        err._actLabel = "v3/snToken";
+        return done(err);
+      }
+      var snTok = trim(res && res.snToken);
+      if (!snTok) return done(new Error("el portal no devolvió snToken"));
+      var sn = res && trim(res.sn);
+      if (!sn)
+        sn = crypto
+          .createHash("md5")
+          .update(snTok + SNTOKEN_SALT)
+          .digest("hex");
+      sn = String(sn).toLowerCase();
+      session.snToken = snTok;
+      session.sn = sn;
+      runActiveOnly(snTok, sn, proxyUrl, function (aErr, sess) {
+        if (aErr) {
+          aErr._snToken = snTok;
+          aErr._sn = sn;
+        }
+        done(aErr, sess);
+      });
+    });
+  }
+  if ((sessionWaiters.push(e), !sessionStarting)) {
+    ((sessionStarting = !0), (session.ready = !1));
+    runDeviceActivation("", function (err, sess) {
+      if (session.manual) return s(null, session);
+      if (!err && sess) return s(null, session);
+      if (err && err.portalCode === GEO_BLOCKED && proxyRescue.isEnabled()) {
+        console.log(
+          "[magis] bloqueo regional (portal100024) en activación directa: iniciando rescate automático con proxies LATAM (solo para activar sesión)..."
+        );
+        var savedSnTok = err._snToken || session.snToken;
+        var savedSn = err._sn || session.sn;
+        return proxyRescue.rescueActivation(
+          { targetHost: HOSTS[0], targetPort: 443 },
+          function (proxyUrl, cb) {
+            if (savedSnTok && savedSn) {
+              return runActiveOnly(savedSnTok, savedSn, proxyUrl, cb);
             }
-          ));
-      }));
+            runDeviceActivation(proxyUrl, cb);
+          },
+          function (pErr, pSess, usedProxy) {
+            if (!pErr && pSess) {
+              console.log(
+                "[magis] sesión real activada vía " +
+                  usedProxy +
+                  " (userId=" +
+                  session.userId +
+                  "). El resto del tráfico continúa directo sin proxy."
+              );
+              return s(null, session);
+            }
+            console.log(
+              "[magis] rescate por proxy LATAM no pudo activar (" +
+                ((pErr && pErr.message) || "sin proxy disponible") +
+                "). Pasando a respaldo de semillas..."
+            );
+            return a(err);
+          }
+        );
+      }
+      return retryActivation(err, (err && err._actLabel) || "v8/active");
+    });
   }
   /* Reintento acotado de activación (v3/snToken y v8/active).
      En redes con DNS secuestrado (Argentina, Chile, etc.) el portal puede
